@@ -1,0 +1,31 @@
+/* 登录 / OAuth 回调两页共享的星空夜景主题。
+   页面级主题，仅由 Login.vue 与 LoginCallback.vue import，不进全局 tokens.css。 */
+
+.night-scene {
+  --night-bg: #14317f;
+  --night-white: rgba(255, 255, 255, 0.6);
+  --night-white-strong: rgba(255, 255, 255, 0.85);
+  --night-accent-rgb: 253, 164, 40;
+  --night-accent: rgb(var(--night-accent-rgb));
+  --night-star: #ffde59; /* 星光黄 */
+  --night-moon: #7ea6ff; /* 月夜蓝 */
+
+  background-color: var(--night-bg);
+}
+
+.night-bg-image {
+  background-image: url('../assets/login/background.jpg');
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: cover;
+}
+
+/* 玻璃拟态卡片（目前仅 OAuth 回调页使用；登录页已改为光环布局）。 */
+.night-glass-card {
+  border-radius: 14px;
+  background: rgba(20, 30, 60, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  box-shadow: 0 8px 32px rgba(5, 12, 40, 0.35);
+}

@@ -1,0 +1,32 @@
+# 本地 demo 用的平台库（MySQL 8）。业务库是本地 DuckDB 文件（make demo-data 生成），不在这里。
+#
+#   docker compose up -d --wait        # 启动并等待健康检查通过
+#   docker compose down -v             # 停止并删除数据卷
+#
+# 宿主端口默认 13306（避开本机已有 MySQL），可用 VANGOGH_MYSQL_PORT 覆盖；
+# 改了端口记得同步 deploy/config/config.demo.ini 的 [platform_mysql] port。
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: ${VANGOGH_MYSQL_CONTAINER:-vangogh-demo-mysql}
+    environment:
+      MYSQL_ROOT_PASSWORD: vangogh_demo_root
+      MYSQL_DATABASE: vangogh
+      MYSQL_USER: vangogh
+      MYSQL_PASSWORD: vangogh_demo
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    ports:
+      - "${VANGOGH_MYSQL_PORT:-13306}:3306"
+    volumes:
+      - vangogh-mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uvangogh", "-pvangogh_demo"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+volumes:
+  vangogh-mysql:

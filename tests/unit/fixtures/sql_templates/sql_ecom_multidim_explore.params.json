@@ -1,0 +1,102 @@
+[
+ {
+  "name": "date_col",
+  "type": "string",
+  "default": "order_date",
+  "required": false,
+  "description": "时间口径轴；当前仅 'order_date'（下单日期）。"
+ },
+ {
+  "name": "start_date",
+  "type": "string",
+  "default": "",
+  "required": true,
+  "description": "时间窗起始日期（YYYY-MM-DD）。"
+ },
+ {
+  "name": "end_date",
+  "type": "string",
+  "default": "",
+  "required": true,
+  "description": "时间窗结束日期（YYYY-MM-DD）。"
+ },
+ {
+  "name": "platform_list",
+  "type": "array",
+  "default": [
+   "app"
+  ],
+  "required": false,
+  "min_items": 1,
+  "items_type": "string",
+  "description": "下单平台筛选；默认 ['app']。"
+ },
+ {
+  "name": "category_list",
+  "type": "array",
+  "default": [
+   "数码"
+  ],
+  "required": false,
+  "min_items": 1,
+  "items_type": "string",
+  "description": "品类筛选；默认 ['数码']。"
+ },
+ {
+  "name": "channel_code_list",
+  "type": "array",
+  "default": [
+   "app_organic"
+  ],
+  "required": false,
+  "min_items": 1,
+  "items_type": "string",
+  "description": "渠道编码筛选；默认 ['app_organic']。"
+ },
+ {
+  "name": "is_refund_list",
+  "type": "array",
+  "default": [
+   "1",
+   "0"
+  ],
+  "required": false,
+  "min_items": 1,
+  "items_type": "string",
+  "description": "是否退款单；默认 ['1','0']（两个都选）。"
+ },
+ {
+  "name": "city_filter",
+  "type": "array",
+  "default": [],
+  "required": false,
+  "items_type": "string",
+  "description": "城市过滤；空数组表示不限。"
+ },
+ {
+  "name": "product_id_filter",
+  "type": "array",
+  "default": [],
+  "required": false,
+  "items_type": "string",
+  "description": "商品 ID 过滤；空数组表示不限。"
+ },
+ {
+  "name": "group_by_cols",
+  "type": "array",
+  "default": [
+   "category"
+  ],
+  "required": false,
+  "min_items": 1,
+  "items_type": "string",
+  "description": "交叉维度字段名列表；可选字段见 [[mth_ecom_field_dictionary]]。"
+ },
+ {
+  "name": "latest_dt_only",
+  "type": "boolean",
+  "default": true,
+  "required": false,
+  "description": "是否仅取最新 dt 分区（防多分区重复计数）；默认 true。"
+ }
+]

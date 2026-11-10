@@ -1,0 +1,33 @@
+# 重复对白名单（治理清单 G19 asset_duplicates 使用）
+#
+# 用途：登记**经人工通读双方 payload 后判定"刻意共存、不是重复"**的资产对。
+# 命中的 finding 不会被删掉，只降级为 severity=info / category=duplicate_allowlisted，
+# 并把 reason / reviewed_by / reviewed_at 带进 suggestion——保留审计痕迹，
+# 避免白名单变成一个静默黑洞。
+#
+# 匹配键 = (kind, category, layer?, sorted(members))。
+#   * members 必填、至少两个 code；顺序无关
+#   * layer 可省，省略即"任意层命中都抑制"
+#   * expires_at 可省；填了日期则过期后重新报出来，防止白名单永久化
+#
+# 为什么不用 finding_id：它是 kind:code:category:evidence 的摘要（见 audit.make_finding），
+# evidence 里含 similarity score——阈值一调或文本轻改 id 就漂，白名单会静默失效。
+#
+# 新增条目的门槛（与 references/scenario-governance.md G19 节的"L2 / L3 / L4 必须通读双方 payload 二次确认"配套）：
+#   1. 先通读双方完整 payload，不能只看 diff_snippet
+#   2. reason 里写清**具体差异点**，不能写"经确认不是重复"
+#   3. 写 reviewed_by / reviewed_at，让后人知道该找谁复核
+#
+# 本文件随 skill 发布包分发（build_plugin_release.sh 整目录打包），是团队共享的判断，
+# 不要挪到 config.yaml——那是凭据+环境文件、每台机器一份、升级时保留不覆盖。
+
+# 示例条目格式（按实际复核结果填写）：
+#   - kind: sql_template
+#     members: [sql_a, sql_b]
+#     layer: L3_manifest_co_occurrence
+#     reason: >
+#       写清具体差异点（取值口径 / 过滤范围 / 输出列），不能只写"经确认不是重复"。
+#     reviewed_by: reviewer
+#     reviewed_at: 2026-01-01
+#     expires_at: null
+allowlist: []

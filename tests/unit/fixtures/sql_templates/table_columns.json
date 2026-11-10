@@ -1,0 +1,59 @@
+{
+ "dwd_order_detail": [
+  "dt",
+  "order_id",
+  "user_id",
+  "order_date",
+  "channel_code",
+  "product_id",
+  "category",
+  "quantity",
+  "gmv",
+  "discount_amount",
+  "pay_amount",
+  "is_refund",
+  "refund_amount",
+  "city",
+  "platform"
+ ],
+ "dim_user": [
+  "dt",
+  "user_id",
+  "register_date",
+  "gender",
+  "age_band",
+  "city_tier",
+  "member_level",
+  "first_channel_code"
+ ],
+ "dim_channel": [
+  "dt",
+  "channel_code",
+  "channel_name",
+  "channel_group"
+ ],
+ "dim_product": [
+  "dt",
+  "product_id",
+  "product_name",
+  "category",
+  "brand",
+  "list_price"
+ ],
+ "ads_sales_target": [
+  "dt",
+  "month",
+  "channel_group",
+  "gmv_target",
+  "order_target"
+ ],
+ "ads_traffic_daily": [
+  "dt",
+  "stat_date",
+  "channel_code",
+  "uv",
+  "pv",
+  "add_cart_users",
+  "order_users"
+ ]
+}

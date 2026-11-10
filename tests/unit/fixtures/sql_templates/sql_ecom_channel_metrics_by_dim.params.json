@@ -1,0 +1,59 @@
+[
+ {
+  "name": "latest_dt_only",
+  "type": "boolean",
+  "default": true,
+  "required": false,
+  "description": "是否仅取最新 dt 分区。默认 true（防多分区重复计数）；置 false 时需给出 dt。"
+ },
+ {
+  "name": "dt",
+  "type": "string",
+  "default": "",
+  "required": false,
+  "description": "指定 dt 分区（VARCHAR，如 '2026-08-24'）。仅在 latest_dt_only=false 时生效。"
+ },
+ {
+  "name": "channel_code_list",
+  "type": "array",
+  "default": [],
+  "required": false,
+  "items_type": "string",
+  "description": "渠道编码筛选，如 ['app_organic','search_ads']。空数组表示不限。"
+ },
+ {
+  "name": "category_list",
+  "type": "array",
+  "default": [],
+  "required": false,
+  "items_type": "string",
+  "description": "品类筛选，如 ['数码','家居']。空数组表示不限。"
+ },
+ {
+  "name": "platform_list",
+  "type": "array",
+  "default": [],
+  "required": false,
+  "items_type": "string",
+  "description": "下单平台筛选，可选：'app' / 'mini_program' / 'web'。空数组表示不限。"
+ },
+ {
+  "name": "city_list",
+  "type": "array",
+  "default": [],
+  "required": false,
+  "items_type": "string",
+  "description": "收货城市筛选。空数组表示不限。"
+ },
+ {
+  "name": "group_by_cols",
+  "type": "array",
+  "default": [
+   "channel_code"
+  ],
+  "required": true,
+  "min_items": 1,
+  "items_type": "string",
+  "description": "分组维度字段名列表。常用：channel_code、category、platform、city、order_date。"
+ }
+]

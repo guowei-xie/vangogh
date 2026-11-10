@@ -1,0 +1,41 @@
+{
+  "name": "vangogh",
+  "version": "0.1.0-codex.1",
+  "description": "数据分析团队角色化数据分析插件：MySQL 只读 + 角色包动态下发 + 反馈飞轮",
+  "author": {
+    "name": "vangogh"
+  },
+  "license": "Proprietary",
+  "keywords": [
+    "vangogh",
+    "vangogh",
+    "数据分析团队",
+    "数据分析",
+    "业务分析",
+    "business-analysis",
+    "mysql",
+    "mcp",
+    "role-pack"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "数据分析团队 / vangogh",
+    "shortDescription": "输入 /vangogh ask 调用分析角色包做业务分析",
+    "longDescription": "面向数据分析团队的 Codex 插件。优先使用 /vangogh ask 发起业务问答，插件会接入只读 MySQL MCP 网关、动态角色包、本地偏好保护和 data-collector 反馈收集流程。",
+    "developerName": "vangogh",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "调用 ask：使用分析角色包分析业务问题",
+      "运行 collect：整理本轮 data-collector 反馈",
+      "运行 doctor：检查 vangogh 插件安装状态"
+    ],
+    "brandColor": "#0F766E",
+    "screenshots": []
+  }
+}

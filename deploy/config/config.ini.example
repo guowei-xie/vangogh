@@ -1,0 +1,133 @@
+# 生产配置模板。请勿提交真实凭证。
+# 部署时复制为 config.ini，chmod 600，并通过 VANGOGH_CONFIG 指向本文件。
+
+[server]
+# gateway（MCP 网关）监听地址
+host = 0.0.0.0
+port = 8089
+# 静态文件根目录，/download/* 从此处提供下载
+static_dir = /app/static
+# 客户端安装说明中使用的对外网关基址（可含子路径），打包插件发布包时会写入安装文档
+gateway_url = https://<网关地址>/vangogh
+
+[admin]
+# 管理后台（API + 内嵌 SPA）监听端口；host 复用 [server] host
+port = 8090
+# 对外子路径前缀：反代不剥前缀透传 admin 时由后端中间件剥掉（如 /vangogh）；留空 = 关闭
+public_prefix = /vangogh
+
+[auth]
+# 后台登录通道，逗号分隔：local（本地账号，默认）/ lark（飞书 OAuth，需下方 [lark] enabled=true）
+# 首个超管：vangogh-admin create-superuser --username <name>（密码交互输入或读 VANGOGH_ADMIN_PASSWORD）
+providers = local
+# 本地登录签发的会话令牌有效期（天）
+session_ttl_days = 7
+
+[lark]
+# 可选：飞书应用。作为登录通道需 [auth] providers 含 lark；[lark_notify] 卡片推送也复用这组凭据。
+enabled = false
+# 飞书开放平台域名：国内版 https://open.feishu.cn，国际版 https://open.larksuite.com
+host = https://open.feishu.cn
+app_id = <LARK_APP_ID>
+app_secret = <LARK_APP_SECRET>
+# 必须与飞书开放平台「重定向 URL」完全一致，指向后端回调（对外前端 base + /api/v1/auth/lark/callback）
+redirect_uri = https://<网关地址>/vangogh/admin/api/v1/auth/lark/callback
+# 飞书登录后端签发的会话令牌有效期（天）
+session_ttl_days = 15
+# 可选：飞书 open_id 逗号分隔，命中即为超管（配置为准，不落库）。本地账号的超管用 create-superuser。
+super_open_ids =
+
+[lark_notify]
+# 新反馈飞书卡片推送：新反馈落库后按角色包绑定关系向运营推送审批卡片（复用 [lark] 凭据）。
+# 需在飞书开放平台：开通 im:message 权限、事件订阅切「长连接」并添加 card.action.trigger、发布版本。
+enabled = false
+# 角色包未绑定运营（或绑定账号已禁用/无 open_id）时的兜底接收人，飞书 open_id 逗号分隔
+fallback_open_ids =
+# 卡片「后台查看详情」链接前缀（不带尾斜杠）；也是打包发布时 <admin_base_url> 的取值来源
+admin_base_url = https://<网关地址>/vangogh
+send_timeout_sec = 5.0
+
+[business_duckdb]
+# 业务侧只读 DuckDB 文件路径（部署机直接挂载）。gateway 进程以 read_only 打开。
+database = /data/vangogh/vangogh.duckdb
+# 逗号分隔；DuckDB 单文件库默认 schema 为 main
+allowed_schemas = main
+query_timeout_ms = 30000
+row_limit = 10000
+default_limit = 1000
+# 单个 DuckDB 实例内存上限 / 查询线程数；留空 = DuckDB 默认（物理内存 80% / CPU 核数）。
+# 库文件被同步替换的瞬间新旧两代实例会短暂并存（最长一个查询超时），内存峰值按 2 倍估算。
+# memory_limit = 8GB
+# threads = 8
+
+[platform_mysql]
+host = <PLATFORM_MYSQL_HOST>
+port = 3306
+schema = vangogh
+user = vangogh_app
+password = <PLATFORM_MYSQL_PASSWORD>
+# 可选：把口令挪出本文件。填了 password_file 且该文件存在时，password 一行被忽略，
+# 口令取 password_file 的内容（strip 后）。适合口令由 secret 管理系统投递到独立文件的场景。
+# ⚠️ 该文件不存在时会**静默回落**到上面的 password 一行（不报错）——所以启用它之后，
+#    password 要么留空、要么保持同一个真值，否则 secret 投递失败会悄悄用上旧口令。
+# password_file = /etc/vangogh/mysql.pw
+
+[rate_limit]
+per_second = 5
+per_minute = 50
+
+[external_api]
+# 对外 SQL 取数服务（/api/v1，数据应用通道）总开关；false 时路由不挂载
+enabled = false
+# 应用未单独配置限流时的默认值（应用级共享，非按 key）
+default_per_second = 5
+default_per_minute = 100
+
+[audit]
+# 是否对每个 MCP 工具调用都写 audit_log（run_query / run_template_sql /
+# submit_feedback 自带审计，不重复写）。运营分析的「活跃用户」口径依赖它——
+# 关掉后只有取数与反馈落库，会话启动类调用不可见。写入量超预期时可置 false 回退。
+log_all_tools = true
+
+# 对外 /api/v1 的元数据接口（/me /tables /tables/{name} /templates）是否写审计。
+# 关着的话「数据应用」视角只看得见 api.query 与 api.run_template 两类调用，
+# 与客户端侧的全工具口径不对等。打开会让对外调用量出现一次台阶（历史没有这些
+# 记录），因此默认关闭，由部署方在选定的灰度时点显式开启。
+log_external_meta = false
+
+[logging]
+level = INFO
+
+[template_render]
+# sql_template 渲染层（见 PRD §7.2.5）。全部有安全默认值，通常不用改。
+#
+# 应急降级闸门：置 false 后含 Jinja2 语法的模板直接返回 TEMPLATE_ENGINE_DISABLED，
+# 纯 :name 模板不受影响。渲染层出事时"改这一行 + 重启 gateway/admin"即可止血，
+# 不必回滚代码。
+jinja_enabled = true
+# 数组参数展开上限：防止一个 IN (...) 展开出十万个字面量把 SQL 撑爆
+max_array_items = 200
+# 渲染结果字符数上限：控制模板 × 参数的组合爆炸
+max_rendered_chars = 200000
+# 传了 params_schema 未声明的 key 时是否报错。默认 true——静默丢弃会让 typo
+# 表现为"参数没生效"，排查成本极高
+strict_unknown_params = true
+
+[data_source.example]
+# 远程 SQL 数据源。config.ini 是数据源唯一真源：
+# 后台「数据源」页只读展示本段并提供健康检查/表元数据同步，不提供改配置入口。
+# false 时引用本源的远程表查询返回 DATA_SOURCE_UNAVAILABLE（fail-closed，不回落本地）
+enabled = false
+# 含 API 前缀、不带尾斜杠
+base_url = https://<remote-host>/data-api/v1
+# 凭证二选一：api_key 直写，或 api_key_file 外置文件（chmod 600）。
+# 注意：api_key_file 已配置但文件不存在时直接报错，不静默回落 api_key。
+api_key = <api_key>
+# api_key_file = /etc/vangogh/remote.key
+# 网关侧整体超时（秒）：略大于远端服务器超时（如 30s），让远端 QUERY_TIMEOUT 先到
+timeout_sec = 40
+# 响应体大小上限（MB）
+max_response_mb = 64
+# admin 自动重同步已登记表结构的周期（分钟，0=关闭）：远端新增动态列（如 c_N）
+# 与列口径变更靠它落地；只刷新已登记为本源的表，远端新表仍需后台手动接入
+auto_sync_interval_min = 60

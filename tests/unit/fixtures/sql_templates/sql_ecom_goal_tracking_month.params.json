@@ -1,0 +1,18 @@
+[
+ {
+  "name": "month_prefix_list",
+  "type": "array",
+  "default": [
+   "2026-01",
+   "2026-02",
+   "2026-03",
+   "2026-04",
+   "2026-05"
+  ],
+  "required": false,
+  "max_items": 5,
+  "min_items": 1,
+  "items_type": "string",
+  "description": "下单月份列表（如 '2026-05'），用于 LEFT(o.order_date, 7) IN (...) 范围；按需传入 ['2025-05','2026-05'] 做同比。"
+ }
+]

@@ -1,0 +1,216 @@
+/* 业务通用工具类（从原 styles.css 迁移并对齐 token） */
+
+.page-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--ht-space-3);
+  margin-bottom: var(--ht-space-4);
+  flex-wrap: wrap;
+}
+
+.page-toolbar__title {
+  display: flex;
+  align-items: center;
+  gap: var(--ht-space-2);
+  color: var(--ht-text-muted);
+  font-size: var(--ht-font-size-sm);
+}
+
+.page-toolbar__title-text {
+  color: var(--ht-text-strong);
+  font-weight: 600;
+  font-size: var(--ht-font-size-base);
+}
+
+.page-toolbar__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--ht-space-2);
+  flex-wrap: wrap;
+}
+
+/* JSON / pre 代码块 */
+.json-block {
+  font-family: var(--ht-font-mono);
+  font-size: var(--ht-font-size-xs);
+  background: var(--ht-code-bg);
+  color: var(--ht-code-text);
+  border: 1px solid var(--ht-code-border);
+  padding: var(--ht-space-3);
+  border-radius: var(--ht-radius-sm);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* renderDiff(s) 输出的三类行 */
+.diff-add {
+  background: var(--ht-status-approved-bg);
+  color: var(--ht-status-approved);
+  display: block;
+  padding: 0 var(--ht-space-2);
+}
+.diff-del {
+  background: var(--ht-status-rejected-bg);
+  color: var(--ht-status-rejected);
+  display: block;
+  padding: 0 var(--ht-space-2);
+}
+.diff-ctx {
+  color: var(--ht-text-muted);
+  display: block;
+  padding: 0 var(--ht-space-2);
+}
+
+/* 通用卡片包装 */
+.ht-card {
+  background: var(--ht-card-bg);
+  border: 1px solid var(--ht-card-border);
+  border-radius: var(--ht-radius-xl);
+  padding: var(--ht-space-4);
+  box-shadow: var(--ht-card-shadow);
+  transition: box-shadow 0.2s;
+}
+.ht-card:hover {
+  box-shadow: var(--ht-shadow-card-hover);
+}
+
+/* 顶栏右侧图标按钮组 */
+.ht-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--ht-card-border);
+  border-radius: var(--ht-radius-lg);
+  background: var(--ht-card-bg);
+  color: var(--ht-text-muted);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.ht-icon-btn:hover {
+  border-color: var(--el-color-primary-light-5);
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+
+/* 侧栏导航计数徽章（靛蓝底白字小 pill） */
+.ht-nav-badge {
+  margin-left: auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--ht-radius-pill);
+  background: var(--el-color-primary);
+  color: #fff;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+  font-weight: 600;
+}
+
+/* 渐变圆形头像（initials） */
+.ht-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--ht-brand-gradient);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+/* StatusTag soft variant 复用样式 */
+.ht-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px var(--ht-space-2);
+  border-radius: var(--ht-radius-pill);
+  font-size: var(--ht-font-size-xs);
+  line-height: 18px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ht-status-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.ht-status-pill--success {
+  color: var(--ht-status-approved);
+  background: var(--ht-status-approved-bg);
+}
+.ht-status-pill--success .ht-status-pill__dot {
+  background: var(--ht-status-approved);
+}
+.ht-status-pill--warning {
+  color: var(--ht-status-pending);
+  background: var(--ht-status-pending-bg);
+}
+.ht-status-pill--warning .ht-status-pill__dot {
+  background: var(--ht-status-pending);
+}
+.ht-status-pill--danger {
+  color: var(--ht-status-rejected);
+  background: var(--ht-status-rejected-bg);
+}
+.ht-status-pill--danger .ht-status-pill__dot {
+  background: var(--ht-status-rejected);
+}
+.ht-status-pill--info {
+  color: var(--ht-status-draft);
+  background: var(--ht-status-draft-bg);
+}
+.ht-status-pill--info .ht-status-pill__dot {
+  background: var(--ht-status-draft);
+}
+.ht-status-pill--primary {
+  color: var(--ht-status-primary);
+  background: var(--ht-status-primary-bg);
+}
+.ht-status-pill--primary .ht-status-pill__dot {
+  background: var(--ht-status-primary);
+}
+
+/* ===== 面板卡片（运营分析各 Tab 与看板共用） =====
+   这几个类此前在每个 Tab 的 <style scoped> 里各抄一份，调一次标题字重要改四个
+   文件。放这里与 .page-toolbar* 同级维护。 */
+.tab-row {
+  margin-top: var(--ht-space-4);
+}
+.panel-title {
+  font-weight: 600;
+  color: var(--ht-text-strong);
+}
+.panel-header {
+  display: flex;
+  align-items: center;
+  gap: var(--ht-space-2);
+}
+.panel-header .spacer {
+  flex: 1;
+}
+.panel-hint {
+  margin-top: var(--ht-space-2);
+  color: var(--ht-text-placeholder);
+  font-size: var(--ht-font-size-xs);
+}
+.text-muted {
+  color: var(--ht-text-muted);
+  font-size: var(--ht-font-size-xs);
+  font-weight: 400;
+}
+.code-inline {
+  font-family: var(--ht-font-mono);
+  font-size: var(--ht-font-size-xs);
+}

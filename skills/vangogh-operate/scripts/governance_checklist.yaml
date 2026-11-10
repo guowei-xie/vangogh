@@ -1,0 +1,328 @@
+# 角色治理清单（`inventory audit-role` 的唯一判断依据）
+#
+# 把「一个角色包怎样才算治理到位」写成可增删的条目。随 skill 发布包分发，是团队共享
+# 的判断——不要挪到 config.yaml（每台机器一份、升级时保留不覆盖，会让标准各自漂移）。
+#
+# 字段：
+#   id          稳定标识（G<nn>），finding.category 以它开头；改 id 等于换一条新标准
+#   group       分组，仅用于展示
+#   title       一句话标准
+#   why         为什么要这样——必须来自真实治理中踩过的坑，写不出 why 的条目不要加
+#   check       二选一：
+#                 {auto: <detector>}   由 audit.py 自动判定：角色级 detector 在 GOVERNANCE_DETECTORS，
+#                                      全平台扫描后按角色切片的（资产健康组）在 PLATFORM_AUDITS
+#                 {manual: <核对要点>}  输出到 manual_checklist，由 LLM / 运营逐条核对
+#   severity    error / warn / info；auto 条目的缺省级别（个别 detector 会按 params 升级；
+#               「资产健康」组的 detector 沿用原审计给每条发现定的级别）
+#   params      可选，传给 detector 的阈值等参数
+#   remedy      命中后怎么处置（走哪类提案、拆到哪种资产）
+#   exemptions  可选，什么情形下这条不适用（按特征写，不写具体角色名）
+#   enabled     false 时整条跳过（临时停用某条标准时用，比删掉更可追溯）
+#
+# 增删规则：
+#   - 新增 manual 条目：只改本文件
+#   - 新增 auto 条目：本文件加条目 + audit.py 注册同名 detector（未注册会直接报错）
+#   - 删除：优先 enabled: false 并在 why 末尾注明停用原因与日期
+
+items:
+  # ---------------- 提示词结构 ----------------
+  - id: G01
+    group: 提示词结构
+    title: 角色私有提示词保持精简
+    why: >-
+      提示词一旦承载口径、列说明、示例 SQL 与当期数字，上游任何变动都要整篇重写、整篇重审；
+      篇幅过万后审核者实际已审不动，改错也看不出来。
+    check: {auto: prompt_size}
+    params: {warn_chars: 5000, error_chars: 10000}
+    severity: warn
+    remedy: >-
+      按 G05~G09 把内容拆进 metric / method / sql_template，提示词只留 G02 的骨架；
+      提示词走 system_prompt update 提案、新增一个瘦身 revision。
+    enabled: true
+
+  - id: G02
+    group: 提示词结构
+    title: 提示词只由七段骨架构成
+    why: 骨架固定后，每次变更只落在某一段或某一个资产上，审核范围可预期。
+    check:
+      manual: >-
+        逐段核对是否只有：定位 / 边界（不适用问题导向哪个角色）/ 数据资产（一段话一张表）/
+        口径红线索引 / 资产路由表 / 每轮必做 / 输出规范。其余段落给出拆分去向。
+    severity: warn
+    remedy: 把骨架外的段落按 G05~G09 的归属拆出。
+    exemptions:
+      - 行为协议类段落（数据来源协议、沉淀边界、不可破坏的护栏）属于提示词本职，可保留
+    enabled: true
+
+  - id: G03
+    group: 提示词结构
+    title: 口径红线不超过 8 条，且每条一句话并指向承载细则的资产
+    why: >-
+      红线是「违反即结论错误」的索引，不是细则本身；条目一多、一长，模型反而抓不住重点，
+      细则也会在提示词和资产里各存一份。
+    check: {auto: redline_index}
+    params:
+      heading_pattern: "红线|硬护栏"
+      max_items: 8
+      max_item_chars: 160
+      # 计算 / 方言类红线（如「先聚合再相除」）本身就是全部细则、没有承载资产，
+      # 强制带 [[code]] 噪声大于收益；需要严格核对时临时改 true
+      require_ref: false
+    severity: info
+    remedy: 合并同类红线；细则下沉到 method，红线里只留一句话 + [[code]]。
+    exemptions:
+      - 数据来源协议、实验校验等行为协议段不算红线索引，不按条数约束
+    enabled: true
+
+  - id: G04
+    group: 提示词结构
+    title: 绑定了资产就必须有资产路由表
+    why: >-
+      资产绑定进角色包不等于会被用到；没有「用户在问什么 → 用哪个指标 / 方法 / 模板」的
+      路由，模型只能在 references 里盲找，绑定形同虚设。
+    check: {auto: routing_table}
+    params:
+      header_keywords: ["指标", "方法", "模板", "SQL", "工作流", "workflow", "method", "metric"]
+      min_header_hits: 2
+    severity: warn
+    remedy: 在提示词补一张路由表，每行一个问题类型，单元格写 [[code]]。
+    exemptions:
+      - 角色包没有绑定任何 metric / method / sql_template / workflow（自由探索型角色）
+    enabled: true
+
+  # ---------------- 内容归属 ----------------
+  - id: G05
+    group: 内容归属
+    title: 提示词不内嵌 SQL
+    why: >-
+      写在提示词里的示例 SQL 没有参数校验、没有 sql_guard 预检，上游改列后静默跑错；
+      收成 sql_template 才能参数化、被审计扫描、被单独修订。
+    check: {auto: inline_sql}
+    severity: warn
+    remedy: >-
+      每段 SQL 拆成一个 sql_template（Jinja 参数化，当期值写成发现式），按 sql-normalization 规范化，
+      所有参数组合过 sql_guard 并实跑；提示词路由表里改成 [[sql_<x>]]。
+    enabled: true
+
+  - id: G06
+    group: 内容归属
+    title: 提示词不内嵌表结构 / 列说明
+    why: >-
+      列含义的权威出处是表元数据（compose 渲染为 references/tables.md）；提示词再抄一遍就成了
+      第二个真源，上游一改必然一边新一边旧。
+    check: {auto: inline_table_doc}
+    severity: warn
+    remedy: >-
+      列口径补进 table_doc（远程表则推动上游字段注册表补齐后 sync-tables）；提示词「数据资产」段
+      每张表只留一句用途，并写明「列级口径以 references/tables.md 为准」。
+    enabled: true
+
+  - id: G07
+    group: 内容归属
+    title: 指标公式与恒等式进 metric
+    why: 公式散落在提示词里无法被多个角色复用，也无法被重复审计发现口径分叉。
+    check:
+      manual: >-
+        找出提示词中的「X = sum(...)」「X 口径为…」类句子，每个对外指标一张 metric：
+        definition 写公式与自检恒等式、drilldown_dims 写可下钻维度。
+    severity: warn
+    remedy: 走 metric kind=new 提案；已有同口径指标时改为引用，不新建（G19 会报出重复副本；新建前也可 `inventory list metric --search` 查同口径）。
+    enabled: true
+
+  - id: G08
+    group: 内容归属
+    title: 跨列规则与口径陷阱进 method
+    why: >-
+      「某列不能当收入」「两根月份轴不能混用」这类规则需要配上判据和反例才讲得清，
+      塞在提示词里只能写成一句结论，模型遇到边界情况无从判断。
+    check:
+      manual: >-
+        找出提示词中的规则段（适用场景 + 规则 + 陷阱），按主题聚成方法卡；每张卡开头写适用场景，
+        结尾写自检方法。
+    severity: warn
+    remedy: 走 method kind=new 提案；提示词红线里只留一句话 + [[mth_<x>]]。
+    enabled: true
+
+  - id: G09
+    group: 内容归属
+    title: 拆分只搬迁、不删口径
+    why: 瘦身最大的风险是在搬迁中悄悄丢掉一条口径，而审核者对比两份长文很难发现。
+    check:
+      manual: >-
+        对原提示词每一段标注去向（哪个资产 code / 保留在骨架 / 确认作废及理由），
+        作为瘦身 revision 的 rationale 附表；不允许出现「无去向」的段落。
+    severity: error
+    remedy: 补齐去向表后再提交 revision；确需作废的口径单独说明并请口径负责人确认。
+    enabled: true
+
+  # ---------------- 防过期 ----------------
+  - id: G10
+    group: 防过期
+    title: 不把当期观测写成常量
+    why: >-
+      行数、金额、最后一个已确认月、类别个数都是某次探查的快照，写进提示词后会随数据积累
+      静默过时，且模型会把它当事实复述给用户。
+    check: {auto: hardcoded_observation}
+    params: {max_snippets: 8}
+    severity: info
+    remedy: >-
+      区分「口径」与「观测」：观测一律改成发现式 SQL（收进 sql_template）或相对时间窗
+      （current_date - INTERVAL n MONTH），输出时注明「本轮实测」；确属固定口径的保留。
+    enabled: true
+
+  - id: G11
+    group: 防过期
+    title: 方法卡提供「别记住 → 现场怎么拿」对照
+    why: 只说「不要写死」不够，模型需要知道每个会变的量应该用哪个模板现场取。
+    check:
+      manual: >-
+        涉及会随时间变化的量（边界月、类别清单、数据新鲜度等）的方法卡，是否有一张
+        「别记住 | 现场怎么拿（[[sql_<x>]]）」对照表。
+    severity: info
+    remedy: 在对应 method 补对照表，走 method kind=update 提案。
+    enabled: true
+
+  # ---------------- 单一真源 ----------------
+  - id: G12
+    group: 单一真源
+    title: 提示词中引用的资产必须已绑定进角色包
+    why: 提示词写了 [[code]] 而角色包没绑定，客户端拿不到该资产，模型会按名字瞎猜。
+    check: {auto: ref_not_in_pack}
+    severity: error
+    remedy: >-
+      在下一版 role_pack_version 里补绑定；若资产尚在提案中，须与提示词同批 apply 后再 compose。
+    enabled: true
+
+  - id: G13
+    group: 单一真源
+    title: 已绑定的资产要能被路由到
+    why: 绑定了却没有任何路由或引用的资产是噪声，还会让人误以为该能力已覆盖。
+    check: {auto: bound_asset_unrouted}
+    severity: info
+    remedy: 补进路由表 / 被其他资产引用；确实不需要的，在下一版 role_pack_version 解绑。
+    enabled: true
+
+  - id: G18
+    group: 单一真源
+    title: 引用的资产与数据源必须真实存在且可用
+    why: >-
+      角色包版本是 compose 那一刻的快照，之后资产被停用 / 删除、表被下线、数据源被关停或远端撤表，
+      版本本身不会报错；客户端照常把引用下发给模型，直到真正取数时才失败，或模型按名字瞎猜口径。
+    check: {auto: ref_existence}
+    severity: error
+    remedy: >-
+      资产不存在 / 停用：恢复资产，或在下一版 role_pack_version 解绑并改掉提示词引用。
+      表未登记表元数据：走 table_doc 提案登记（远程表对数据源 sync-tables）。业务库 / 远端已无此表：
+      确认是改名还是下线——改名则更新 table_acl 与引用，下线则解绑并改写依赖它的资产。
+      数据源不存在 / 未启用：交平台开发核对 config.ini 的数据源配置。
+      「无法核实」不是通过：补齐 data_sources.read 等只读权限或等远端恢复后重跑。
+    enabled: true
+
+  - id: G14
+    group: 单一真源
+    title: 远程数据源的表级说明不写进 table_doc description
+    why: >-
+      远程表的元数据在 sync-tables 时会被上游下发的描述整体覆盖，写在 description 里的长叙事
+      会在下一次同步时静默消失。
+    check:
+      manual: >-
+        角色用到的远程数据源表，其跨列使用规则是否落在 method / 提示词，而非 table_doc
+        description；列级口径是否由上游字段注册表提供。
+    severity: warn
+    remedy: 把叙事搬到 method；列口径推动上游补齐后 sync-tables。
+    enabled: true
+
+  # ---------------- 流程纪律 ----------------
+  - id: G15
+    group: 流程纪律
+    title: 提示词与其引用的新资产同批 apply，按「apply → sync-tables → compose → release」顺序上线
+    why: >-
+      提示词先 apply 会引用不存在的资产；先 compose 后 sync 会让新版本立刻挂上 table_doc 的
+      stale_ref；compose 会把提示词快照进 manifest，顺序反了会把旧提示词冻进新版本。
+    check:
+      manual: >-
+        role_pack_version 提案的 change_summary 是否写明依赖的提案号与执行顺序；
+        瘦身 revision 的 rationale 是否写明「须与 #… 同批 apply」。
+    severity: warn
+    remedy: 在提案 rationale / change_summary 里补顺序说明。
+    enabled: true
+
+  - id: G16
+    group: 流程纪律
+    title: rationale / change_summary 写正文，不留 @路径 字面量
+    why: >-
+      长文本走文件传参时，若命令不展开 @path，提案池里留下的只是一行本地路径，
+      审计线永久断掉（版本快照不可改）。
+    check: {auto: atfile_literal}
+    severity: warn
+    remedy: >-
+      当前版本命中：下一版 change_summary 写全文并补述前一版的变更。资产文本命中：走 kind=update 修正。
+      CLI 的 --rationale / --change-summary 支持 @path（须以 @/ @~ @./ @../ 或 Windows 盘符如 @C:\ 开头）。
+      自动判定只覆盖版本 change_summary 与资产 / 提示词正文；提案 rationale 和无 ./ 前缀的 @x.txt
+      这类字面量不在检测范围，需人工确认。
+    enabled: true
+
+  - id: G17
+    group: 流程纪律
+    title: 当前版本无 stale_ref
+    why: stale_ref 说明客户端拿到的资产快照已落后于后台现值，治理成果没有到达用户。
+    check: {auto: stale_ref}
+    severity: warn
+    remedy: 由运营在后台重新 compose 并 release（本 skill 只能草拟 role_pack_version 提案）。
+    enabled: true
+
+  # ---------------- 资产健康（全平台审计，按角色归属切片） ----------------
+  # 三项审计扫全平台一次（--all 下共用），本角色绑定的资产 / 授权表 / 提示词上的发现进本角色体检；
+  # 不归属任何角色的（孤儿、未绑定资产之间的重复）只在 --all 的「平台级」一节报出。
+  # params.exclude_categories 可屏蔽某类发现。
+  - id: G19
+    group: 资产健康
+    title: 角色用到的资产没有重复副本
+    why: >-
+      同口径的指标 / 方法 / SQL 存两份，一份被修了另一份没修，不同角色就会给出不同的数；
+      同一个角色包里放两份，提示词里还会出现互相打架的路由。
+    check: {auto: asset_duplicates}
+    params:
+      similarity: 0.75
+      allowlist: audit_duplicates_allowlist.yaml   # 相对 scripts/；人工判定为刻意共存的对登记在这里
+    severity: warn
+    remedy: >-
+      L1 名称 / code 别名可直接出主备合并方案；L2 / L3 / L4 是候选，先通读双方完整 payload 再定。
+      合并走保留方 kind=update + 副本归档提案；同包共现的再推一版 role_pack_version 去掉副本。
+      判定为刻意共存的，登记进重复对白名单（写清差异点、复核人与日期）。
+    exemptions:
+      - 已登记进重复对白名单的资产对（降级为 info，复核判断是否仍成立）
+    enabled: true
+
+  - id: G20
+    group: 资产健康
+    title: 角色用到的资产引用健全
+    why: >-
+      文本里提到已不存在的 code、工作流依赖没编进包、table_acl 禁掉的列已改名、
+      参数声明与正文不一致——这些都在运行时才炸，且客户端只看到一句取数失败。
+    check: {auto: reference_health}   # 不扫 stale_ref：当前版本的过期引用由 G17 判
+    severity: warn
+    remedy: >-
+      broken_ref / param_unbound / 模板问题：对该资产起 kind=update 提案；
+      contract_ref_not_in_pack / table_acl_*：下一次 role_pack_version 提案里修；
+      孤儿（平台级）：与运营确认后再起 enabled=false 的归档提案。
+    exemptions:
+      - 已停用但短期保留的资产会被列为孤儿，与运营确认前不动
+    enabled: true
+
+  - id: G21
+    group: 资产健康
+    title: 角色用到的资产内容干净（无外链 / 本地路径 / PII / 环境硬编码）
+    why: >-
+      资产正文会原样下发到每个用户的客户端；外链与本地路径换台机器就失效，
+      PII 与环境硬编码则是直接外泄。
+    check: {auto: content_hygiene}
+    params:
+      patterns: audit_patterns.yaml   # 相对 scripts/；模式表决定扫什么
+    severity: warn
+    remedy: >-
+      通读 suggestion.sanitized_payload_diff 后，用 sanitized_payload 起 kind=update 提案；
+      cleanup_breaks_asset=true 的优先参数化改造，改不成再归档。
+    exemptions:
+      - 业务允许保留的外部参考文献（diff 只是机械替换的提示，不是定论）
+    enabled: true

@@ -1,0 +1,14 @@
+[
+ {
+  "name": "channel_group_list",
+  "type": "array",
+  "default": [
+   "自营渠道"
+  ],
+  "required": false,
+  "max_items": 4,
+  "min_items": 1,
+  "items_type": "string",
+  "description": "渠道组列表（如 '自营渠道'、'分销渠道'），用于 c.channel_group IN (...) 范围；建议最多 4 个。"
+ }
+]

@@ -1,0 +1,435 @@
+"""反馈审批共享服务：web route 与飞书卡片回调两条通道的唯一写入口。
+
+从 admin/routes/feedback.py 抽出，收敛三件事：
+- **行锁 + 幂等**：with_for_update 防 web/卡片并发双审；status 已非 new 时返回
+  already_processed，不写库（web 端由此从「静默覆盖」变为 409）。
+- **审计**：details 增加 channel 字段区分 admin_web / lark_card。
+- **卡片同步**：commit 后 fire-and-forget 把该反馈全部已发卡片 PATCH 成已处理态，
+  多接收人（兜底场景）与双通道下卡片状态保持一致；失败只记日志。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from vangogh.admin.auth import in_scope
+from vangogh.admin.services import feedback_material_svc
+from vangogh.common import bg_tasks, lark_client, lark_notify
+from vangogh.common.errors import VangoghError
+from vangogh.common.lark_card import build_feedback_card
+from vangogh.common.logging import get_logger
+from vangogh.common.models import AuditLog, Feedback, FeedbackLarkMessage, RolePack
+from vangogh.common.timebase import now_utc as _now
+from vangogh.gateway.audit import payload_hash
+
+log = get_logger("feedback_approval")
+
+ApprovalAction = Literal["accept", "reject"]
+ApprovalChannel = Literal["admin_web", "lark_card"]
+
+
+def _archived_reason(feedback_id: int, verb: str, reason: str | None) -> str:
+    """素材归档理由：来源反馈的处置动作 + 运营填写的补充说明（忽略与退回共用一种写法）。"""
+    return f"来源反馈 #{feedback_id} {verb}" + (f"：{reason}" if reason else "")
+
+
+@dataclass(frozen=True)
+class ApprovalOutcome:
+    feedback: Feedback
+    already_processed: bool
+    material_id: int | None = None
+    material_status: str | None = None
+    material_created: bool = False
+
+
+def _audit(row: Feedback, *, tool: str, rows_returned: int, details: dict[str, Any]) -> AuditLog:
+    """反馈审批动作的审计行；固定字段只在这一处填。
+
+    刻意**不写** ``token_hash``：这是运营的动作行，而 ``row.token_hash`` 是
+    **反馈提交者**的。曾经写进去，于是 ``audit_source`` 把整行判成 client，
+    运营每点一次采纳都混进了「用户调用量」和「活跃分析师」。提交者身份改放
+    ``details``——追溯能力保留，但不参与来源判定。
+
+    来源判定靠 ``details.actor``（调用方一直都填）与 ``feedback.`` tool 前缀，
+    两条都指向 ADMIN。
+    """
+    enriched = dict(details)
+    if row.token_hash:
+        enriched.setdefault("submitter_token_hash_prefix", row.token_hash[:8])
+    return AuditLog(
+        token_hash=None,
+        role_pack_id=row.role_pack_id,
+        tool=tool,
+        payload_hash=payload_hash(str(row.id)),
+        tables=None,
+        ok=1,
+        err_code=None,
+        latency_ms=None,
+        rows_returned=rows_returned,
+        details=enriched,
+    )
+
+
+def raise_if_already_processed(outcome: ApprovalOutcome) -> None:
+    """已处理反馈的 409 语义归本服务所有；HTTP 入口（web route）统一调用。
+
+    卡片回调入口不用它——回调没有 HTTP 状态码，按 already_processed 出 toast。
+    """
+    if outcome.already_processed:
+        raise VangoghError(
+            "FEEDBACK_ALREADY_PROCESSED",
+            f"反馈已被 {outcome.feedback.assignee or '他人'} 处理",
+            409,
+            {"status": outcome.feedback.status, "assignee": outcome.feedback.assignee},
+        )
+
+
+def decision_counts(feedback: Feedback) -> tuple[int, int]:
+    """(采纳数, 候选总数)。无逐条明细时按整批 status 派生：accepted 全采、rejected 全忽。"""
+    total = len(feedback.candidates_json or [])
+    decisions = feedback.candidate_decisions_json
+    if decisions:
+        return sum(1 for d in decisions if d.get("decision") == "accept"), total
+    return (total if feedback.status == "accepted" else 0), total
+
+
+def accepted_count(feedback: Feedback) -> int | None:
+    """已处理反馈的采纳条数；未处理（new）没有该概念，返回 None。"""
+    if feedback.status == "new":
+        return None
+    return decision_counts(feedback)[0]
+
+
+def _validate_decisions(
+    candidates: list[dict[str, Any]], decisions: list[dict[str, Any]]
+) -> None:
+    """强制一次性对全部候选表态：条数全覆盖、candidate_id（双方都有时）逐位一致。"""
+    if len(decisions) != len(candidates):
+        raise VangoghError(
+            "FEEDBACK_DECISIONS_MISMATCH",
+            f"决策数（{len(decisions)}）与候选数（{len(candidates)}）不一致，须逐条全覆盖",
+            422,
+            {"expected": len(candidates), "got": len(decisions)},
+        )
+    for i, (cand, dec) in enumerate(zip(candidates, decisions)):
+        given = dec.get("candidate_id")
+        actual = cand.get("id")
+        if given and actual and str(given) != str(actual):
+            raise VangoghError(
+                "FEEDBACK_DECISIONS_MISMATCH",
+                f"第 {i + 1} 条决策的 candidate_id（{given}）与候选（{actual}）不匹配",
+                422,
+                {"index": i, "given": str(given), "actual": str(actual)},
+            )
+
+
+async def approve(
+    session: AsyncSession,
+    feedback_id: int,
+    *,
+    action: ApprovalAction,
+    actor: str,
+    reason: str | None,
+    scope_role_pack_id: int | None,
+    channel: ApprovalChannel,
+) -> ApprovalOutcome:
+    """整批采纳/忽略（内部标识 reject）：不写逐条明细（NULL = 全体同 status）。"""
+    return await _decide(
+        session,
+        feedback_id,
+        decisions=None,
+        batch_action=action,
+        actor=actor,
+        reason=reason,
+        scope_role_pack_id=scope_role_pack_id,
+        channel=channel,
+    )
+
+
+async def resolve(
+    session: AsyncSession,
+    feedback_id: int,
+    decisions: list[dict[str, Any]],
+    *,
+    actor: str,
+    reason: str | None,
+    scope_role_pack_id: int | None,
+    channel: ApprovalChannel,
+) -> ApprovalOutcome:
+    """逐条采纳/忽略：decisions 按候选数组顺序全覆盖，每项
+    {candidate_id?, decision: "accept"|"reject", reason?}。
+    ≥1 条采纳 → accepted 并生成仅含被采纳候选的素材；全忽略 → rejected 无素材。
+    """
+    return await _decide(
+        session,
+        feedback_id,
+        decisions=decisions,
+        batch_action=None,
+        actor=actor,
+        reason=reason,
+        scope_role_pack_id=scope_role_pack_id,
+        channel=channel,
+    )
+
+
+async def _decide(
+    session: AsyncSession,
+    feedback_id: int,
+    *,
+    decisions: list[dict[str, Any]] | None,
+    batch_action: ApprovalAction | None,
+    actor: str,
+    reason: str | None,
+    scope_role_pack_id: int | None,
+    channel: ApprovalChannel,
+) -> ApprovalOutcome:
+    """整批与逐条共用的核心：行锁 + 幂等 + 写库 + 审计 + 卡片同步只存在这一份。
+
+    decisions 与 batch_action 恰好给定其一（decisions=None 即整批模式）。
+    范围外或不存在统一 404（防枚举，见 auth.in_scope）。
+    """
+    assert (decisions is None) != (batch_action is None)
+    row = (
+        await session.execute(
+            select(Feedback).where(Feedback.id == feedback_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if row is None or not in_scope(row.role_pack_id, scope_role_pack_id):
+        raise VangoghError("FEEDBACK_NOT_FOUND", "反馈不存在", 404)
+
+    candidates = row.candidates_json or []
+    if decisions is not None:
+        _validate_decisions(candidates, decisions)
+
+    if row.status != "new":
+        # rollback 会使行内已加载属性过期，调用方随后同步读 status/assignee 会在
+        # async session 下触发 MissingGreenlet；先 expunge 保留已加载值（detached 只读）。
+        session.expunge(row)
+        await session.rollback()
+        return ApprovalOutcome(feedback=row, already_processed=True)
+
+    details: dict[str, Any] = {
+        "actor": actor,
+        "feedback_id": row.id,
+        "reason": reason,
+        "channel": channel,
+    }
+    accepted: list[dict[str, Any]] | None = None  # None = 整批，素材沿用全量候选
+    if decisions is not None:
+        accepted, rejected = [], []
+        for cand, dec in zip(candidates, decisions):
+            (accepted if dec.get("decision") == "accept" else rejected).append(cand)
+        entries = [
+            {
+                "index": i,
+                "candidate_id": cand.get("id"),
+                "decision": dec.get("decision"),
+                "reason": dec.get("reason"),
+            }
+            for i, (cand, dec) in enumerate(zip(candidates, decisions))
+        ]
+        decided_at = _now().isoformat(timespec="seconds")
+        row.candidate_decisions_json = [
+            {**e, "actor": actor, "decided_at": decided_at} for e in entries
+        ]
+        is_accept = bool(accepted)
+        tool = "feedback.resolve"
+        details.update(
+            decisions=entries,
+            accepted_candidate_ids=[str(c["id"]) for c in accepted if c.get("id")],
+            rejected_candidate_ids=[str(c["id"]) for c in rejected if c.get("id")],
+        )
+    else:
+        is_accept = batch_action == "accept"
+        tool = f"feedback.{batch_action}"
+        details["candidate_ids"] = [str(c.get("id")) for c in candidates if c.get("id")]
+
+    row.status = "accepted" if is_accept else "rejected"
+    row.assignee = actor
+
+    material_id: int | None = None
+    material_status: str | None = None
+    material_created = False
+    rows_returned = 0
+    if is_accept:
+        material, material_created = await feedback_material_svc.create_from_feedback(
+            session, row, candidates=accepted
+        )
+        material_id = material.id
+        material_status = material.status
+        details["material_id"] = material.id
+        details["material_created"] = material_created
+        rows_returned = 1
+    else:
+        # 全忽时回收池中素材：素材被 restore_material 从归档恢复后会重新变回
+        # available，此时源反馈可能已退回 new（历史自动起草的存量素材同理）；
+        # 不归档的话「忽略」只改反馈状态、素材照旧留在池里，与前端确认框承诺的
+        # 「不会进入素材池」相悖。consumed / archived 不动（已生成的提案不受
+        # 影响），语义与退回重审一致。
+        archived_ids = await feedback_material_svc.archive_available_by_feedback(
+            session, row.id, actor=actor, reason=_archived_reason(row.id, "已忽略", reason)
+        )
+        details["archived_material_ids"] = archived_ids
+
+    session.add(_audit(row, tool=tool, rows_returned=rows_returned, details=details))
+    await session.commit()
+
+    schedule_card_sync(row.id, channel=channel)
+    return ApprovalOutcome(
+        feedback=row,
+        already_processed=False,
+        material_id=material_id,
+        material_status=material_status,
+        material_created=material_created,
+    )
+
+
+@dataclass(frozen=True)
+class RevertOutcome:
+    feedback: Feedback
+    archived_material_ids: list[int]
+
+
+async def revert(
+    session: AsyncSession,
+    feedback_id: int,
+    *,
+    actor: str,
+    reason: str | None,
+    scope_role_pack_id: int | None,
+    channel: ApprovalChannel = "admin_web",
+) -> RevertOutcome:
+    """退回重审：已处理反馈回到待处理，可重新采纳/忽略。
+
+    同一事务内：自动归档该反馈的 available 素材（consumed/archived 及
+    已生成的提案不动），清空逐条决策明细（上一轮决策此后只存在于历史
+    审计 details 中），commit 后把已发卡片刷回待处理态。
+    """
+    row = (
+        await session.execute(
+            select(Feedback).where(Feedback.id == feedback_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if row is None or not in_scope(row.role_pack_id, scope_role_pack_id):
+        raise VangoghError("FEEDBACK_NOT_FOUND", "反馈不存在", 404)
+
+    if row.status == "new":
+        # 同 _decide：rollback 前 expunge，防调用方读 detached 行触发 MissingGreenlet
+        session.expunge(row)
+        await session.rollback()
+        raise VangoghError(
+            "FEEDBACK_NOT_HANDLED",
+            "反馈处于待处理状态，无需退回",
+            409,
+            {"status": "new"},
+        )
+
+    archived_ids = await feedback_material_svc.archive_available_by_feedback(
+        session, feedback_id, actor=actor, reason=_archived_reason(feedback_id, "已退回", reason)
+    )
+
+    prev_status, prev_assignee = row.status, row.assignee
+    row.status = "new"
+    row.assignee = None
+    row.candidate_decisions_json = None
+
+    session.add(
+        _audit(
+            row,
+            tool="feedback.revert",
+            rows_returned=len(archived_ids),
+            details={
+                "actor": actor,
+                "feedback_id": row.id,
+                "reason": reason,
+                "channel": channel,
+                "previous_status": prev_status,
+                "previous_assignee": prev_assignee,
+                "archived_material_ids": archived_ids,
+            },
+        )
+    )
+    await session.commit()
+
+    schedule_card_sync(row.id, channel=channel)
+    return RevertOutcome(feedback=row, archived_material_ids=archived_ids)
+
+
+async def build_status_card(session: AsyncSession, feedback: Feedback, channel: str) -> dict:
+    """按反馈当前状态构建卡片（回调原地更新与异步 PATCH 共用）。
+
+    new = 待处理态（退回重审后重建，含 checker 表单/按钮，旧回调协议原样有效）；
+    其余为已处理态。卡片永远刷成当前 DB 状态对应形态，并发乱序下最终一致。
+    """
+    role_pack_name = None
+    if feedback.role_pack_id:
+        role_pack_name = (
+            await session.execute(
+                select(RolePack.name).where(RolePack.id == feedback.role_pack_id)
+            )
+        ).scalar_one_or_none()
+    detail_url = lark_notify.feedback_detail_url(feedback.id)
+    if feedback.status == "new":
+        return build_feedback_card(
+            feedback=feedback,
+            role_pack_name=role_pack_name,
+            detail_url=detail_url,
+            state="pending",
+        )
+    state = "accepted" if feedback.status == "accepted" else "rejected"
+    return build_feedback_card(
+        feedback=feedback,
+        role_pack_name=role_pack_name,
+        detail_url=detail_url,
+        state=state,
+        handled_by=feedback.assignee,
+        handled_at=None,
+        channel=channel,
+        # 是否展示 x/y 由卡片内部的 partial 门判定（全采/全忽的计数不产生渲染差异）
+        decision_counts=decision_counts(feedback),
+    )
+
+
+async def sync_cards(feedback_id: int, *, channel: str) -> None:
+    """把该反馈全部已发卡片 PATCH 成当前状态对应形态；失败只记日志（超 14 天窗等）。"""
+    try:
+        from vangogh.common.db import get_session_factory
+
+        async with get_session_factory()() as session:
+            feedback = (
+                await session.execute(select(Feedback).where(Feedback.id == feedback_id))
+            ).scalar_one_or_none()
+            if feedback is None:
+                return
+            message_ids = (
+                await session.execute(
+                    select(FeedbackLarkMessage.message_id).where(
+                        FeedbackLarkMessage.feedback_id == feedback_id
+                    )
+                )
+            ).scalars().all()
+            if not message_ids:
+                return
+            card = await build_status_card(session, feedback, channel)
+        for message_id in message_ids:
+            try:
+                await lark_client.patch_card(message_id, card)
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "lark_card_sync_failed",
+                    feedback_id=feedback_id,
+                    message_id=message_id,
+                    error=str(exc),
+                )
+    except Exception:  # noqa: BLE001
+        log.exception("lark_card_sync_error", feedback_id=feedback_id)
+
+
+def schedule_card_sync(feedback_id: int, *, channel: str) -> None:
+    """fire-and-forget 卡片状态同步；推送未启用（或凭据缺失）时跳过。"""
+    if not lark_notify.push_ready():
+        return
+    bg_tasks.spawn(sync_cards(feedback_id, channel=channel))

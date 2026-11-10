@@ -1,0 +1,99 @@
+# 内容卫生扫描模式（治理清单 G21 content_hygiene 使用）
+#
+# 每条 pattern 至少含 name / category / regex；可选 description / replacement / severity。
+# regex 使用块标量 `|-` 避免 YAML 转义噪声——原文即正则文本。
+# replacement 缺省按 category 取默认占位符（见 audit.DEFAULT_REPLACEMENTS）。
+# severity 缺省 warn。
+#
+# 修改后无需重启脚本——CLI 每次调用都重新读取。
+# 定制模式文件：改治理清单 G21 的 params.patterns（或用 `audit-role --checklist` 指向一份改过的清单）。
+patterns:
+  # ---- 外部链接 / 文档链接 ----
+  - name: feishu_doc_url
+    category: external_link
+    description: 飞书/Lark 文档或表格链接
+    regex: |-
+      https?://[^\s'"`)]*(feishu\.cn|larksuite\.com|larkoffice\.com)[^\s'"`)]*
+  - name: generic_http_url
+    category: external_link
+    description: 任意 http(s) 链接
+    regex: |-
+      https?://[^\s'"`)<>]+
+  - name: ftp_url
+    category: external_link
+    description: ftp 链接
+    regex: |-
+      ftp://[^\s'"`)<>]+
+
+  # ---- 本地路径 ----
+  - name: posix_user_home
+    category: local_path
+    description: macOS 本地用户路径
+    regex: |-
+      /Users/[A-Za-z0-9_.\-]+(?:/[^\s'"`]*)?
+  - name: linux_home
+    category: local_path
+    description: Linux 本地用户路径
+    regex: |-
+      /home/[A-Za-z0-9_.\-]+(?:/[^\s'"`]*)?
+  - name: windows_path
+    category: local_path
+    description: Windows 绝对路径
+    regex: |-
+      [A-Za-z]:\\(?:[^\s'"`]+\\?)+
+  - name: macos_volume
+    category: local_path
+    description: macOS 挂载卷路径
+    regex: |-
+      /Volumes/[^\s'"`]+
+  - name: tilde_home
+    category: local_path
+    description: tilde 主目录引用
+    regex: |-
+      (?<![\w.])~/[A-Za-z0-9_.\-/]+
+
+  # ---- 环境硬编码 ----
+  - name: localhost_host
+    category: env_hardcode
+    description: localhost / 回环地址
+    regex: |-
+      \b(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?\b
+  - name: private_lan_ip
+    category: env_hardcode
+    description: 内网网段 IP（10.* / 172.* / 192.*）
+    regex: |-
+      \b(?:10|172|192)\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?\b
+  - name: local_tld
+    category: env_hardcode
+    description: 内部域名后缀
+    regex: |-
+      \b[A-Za-z0-9.\-]+\.(local|internal|lan|test)\b
+
+  # ---- 个人信息 ----
+  - name: cn_mobile
+    category: pii
+    description: 11 位国内手机号
+    replacement: '<PHONE>'
+    regex: |-
+      \b1[3-9]\d{9}\b
+  - name: email_address
+    category: pii
+    description: 邮箱
+    replacement: '<EMAIL>'
+    regex: |-
+      [\w.+\-]+@[\w\-]+\.[\w.\-]+
+  - name: cn_id_card
+    category: pii
+    description: 18 位身份证号
+    replacement: '<ID>'
+    regex: |-
+      \b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b
+
+  # ---- 表意主语污染 ----
+  - name: first_person_subject
+    category: local_info
+    description: 第一人称主语，泛化资产中应改成角色或岗位
+    replacement: '<ROLE>'
+    severity: info
+    regex: |-
+      (?<![A-Za-z])(我|我的|本人|我们|咱们)(?=[一-龥])

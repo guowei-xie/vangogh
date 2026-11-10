@@ -1,0 +1,35 @@
+{
+  "id": "openclaw-vangogh",
+  "name": "vangogh",
+  "description": "数据分析团队角色化数据分析插件（openclaw 端）：MySQL 只读 + 角色包动态下发 + 反馈飞轮。MCP 工具由远端 gateway 提供，本插件负责 hooks/skills/CLI 命令。",
+  "version": "0.1.0-openclaw.1",
+  "channels": [],
+  "skills": [
+    "./skills/agents",
+    "./skills/toolkits",
+    "./skills/onboarding"
+  ],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "gatewayUrl": {
+        "type": "string",
+        "description": "vangogh MCP gateway URL，例如 https://<网关地址>/vangogh"
+      },
+      "tokenPath": {
+        "type": "string",
+        "default": "~/.vangogh/token",
+        "description": "本地 token 文件路径"
+      },
+      "stateDir": {
+        "type": "string",
+        "default": "~/.vangogh",
+        "description": "本地角色包/偏好缓存目录"
+      }
+    }
+  },
+  "contracts": {
+    "tools": []
+  }
+}

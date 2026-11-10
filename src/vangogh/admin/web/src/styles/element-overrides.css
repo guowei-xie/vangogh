@@ -1,0 +1,77 @@
+/* Element Plus 局部微调：仅按 token 覆盖关键观感点，避免改组件库源样式 */
+
+/* 主容器底色对齐 page-bg */
+.el-main {
+  background: var(--ht-page-bg);
+}
+
+/* 卡片大圆角 + 边框对齐 token（全站 el-card 生效） */
+.el-card {
+  --el-card-border-radius: var(--ht-radius-xl);
+  --el-card-border-color: var(--ht-card-border);
+}
+
+/* 侧栏菜单配色统一走 token（浅色/暗色两套主题都由 --ht-aside-* 驱动） */
+.el-menu {
+  --el-menu-bg-color: var(--ht-aside-bg);
+  --el-menu-hover-bg-color: var(--ht-aside-bg-hover);
+  --el-menu-text-color: var(--ht-aside-text);
+  --el-menu-active-color: var(--ht-aside-text-active);
+}
+
+/* 顶栏 */
+.el-header {
+  background: var(--ht-header-bg) !important;
+  border-bottom: 1px solid var(--ht-header-border);
+}
+
+/* 表格密度 */
+.el-table .el-table__row {
+  height: var(--ht-row-h);
+}
+.el-table th.el-table__cell,
+.el-table td.el-table__cell {
+  padding: 0;
+}
+:root[data-density='compact'] .el-table .cell {
+  padding-top: 4px;
+  padding-bottom: 4px;
+  line-height: 1.4;
+}
+
+/* 抽屉/对话框内边距同步密度 */
+:root[data-density='compact'] .el-drawer__body {
+  padding: var(--ht-space-4);
+}
+:root[data-density='compact'] .el-dialog__body {
+  padding: var(--ht-space-4) var(--ht-space-5);
+}
+
+/* 暗色模式下补色：tag、表格 hover 等 Element Plus 没有自动跟随的局部 */
+:root[data-theme='dark'] .el-table {
+  --el-table-border-color: var(--ht-card-border);
+  --el-table-bg-color: var(--ht-card-bg);
+  --el-table-tr-bg-color: var(--ht-card-bg);
+  --el-table-header-bg-color: var(--ht-card-bg);
+  --el-table-row-hover-bg-color: var(--ht-aside-bg-hover);
+  --el-table-header-text-color: var(--ht-text-strong);
+}
+
+:root[data-theme='dark'] .el-card,
+:root[data-theme='dark'] .el-descriptions__body,
+:root[data-theme='dark'] .el-drawer,
+:root[data-theme='dark'] .el-dialog {
+  background: var(--ht-card-bg);
+  color: var(--ht-text-regular);
+}
+
+:root[data-theme='dark'] .el-pagination {
+  --el-pagination-bg-color: transparent;
+  --el-pagination-button-bg-color: var(--ht-card-bg);
+  --el-pagination-hover-color: var(--el-color-primary);
+}
+
+/* 面包屑当前项颜色对齐 token */
+.bc-current {
+  color: var(--ht-text-strong) !important;
+}

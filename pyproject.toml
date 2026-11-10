@@ -1,0 +1,71 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vangogh"
+version = "0.1.0"
+description = "数据分析团队多客户端 AI 插件配套：MCP 网关 + 管理后台"
+requires-python = ">=3.11"
+readme = "README.md"
+authors = [{ name = "vangogh" }]
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.27",
+  "aiomysql>=0.2",
+  "duckdb>=1.5.3",
+  "sqlalchemy[asyncio]>=2.0",
+  "alembic>=1.13",
+  "sqlglot>=23.0",
+  # sql_template 渲染引擎。3.1 起 SandboxedEnvironment / finalize 语义稳定；
+  # 上限 <4 防大版本语义漂移（沙箱与 finalize 是安全边界，不能随大版本静默变化）。
+  # 唯一传递依赖 MarkupSafe 已由 alembic->mako 引入，本项目新增的是纯 Python wheel。
+  "jinja2>=3.1,<4",
+  "pydantic>=2.6",
+  "structlog>=24.1",
+  "httpx>=0.27",
+  "cryptography>=42.0",
+  # 飞书卡片回调 WS 长连接（私有帧协议必须走 SDK）；仅 admin 进程 lazy import
+  "lark-oapi>=1.4",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "pytest-asyncio>=0.23",
+  "ruff>=0.4",
+  "mypy>=1.10",
+]
+
+[project.scripts]
+vangogh-gateway = "vangogh.gateway.server:run"
+vangogh-admin = "vangogh.admin.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vangogh"]
+
+[tool.hatch.build.targets.wheel.force-include]
+# 前端构建产物随 wheel 一起打包，确保部署机一启动 admin 即能服务 SPA。
+# CI 在 hatch build 之前需先 `npm ci && npm run build`（详见 README）。
+"src/vangogh/admin/web/dist" = "vangogh/admin/web/dist"
+
+[tool.hatch.build.targets.sdist.force-include]
+# uv build 默认会从 sdist 再构建 wheel；sdist 也需要携带前端构建产物。
+"src/vangogh/admin/web/dist" = "src/vangogh/admin/web/dist"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "N"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

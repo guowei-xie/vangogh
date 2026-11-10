@@ -1,0 +1,14 @@
+{
+  "name": "vangogh-internal",
+  "description": "数据分析团队内部 marketplace",
+  "owner": {
+    "name": "vangogh"
+  },
+  "plugins": [
+    {
+      "name": "vangogh",
+      "description": "数据分析团队角色化数据分析插件：MySQL 只读 + 角色包动态下发 + 反馈飞轮",
+      "source": "./"
+    }
+  ]
+}

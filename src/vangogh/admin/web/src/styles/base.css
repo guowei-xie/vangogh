@@ -1,0 +1,31 @@
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  font-family: var(--ht-font-sans);
+  color: var(--ht-text-regular);
+  background: var(--ht-page-bg);
+}
+
+body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+a {
+  color: var(--el-color-primary);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+::selection {
+  background: rgba(99, 102, 241, 0.22);
+}

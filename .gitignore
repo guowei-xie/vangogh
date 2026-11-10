@@ -1,0 +1,51 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+.env.*
+!.env.example
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+.coverage
+htmlcov/
+.idea/
+.vscode/
+config.ini
+config.local.ini
+*.secret.ini
+
+# 前端工程：源码入库，依赖与构建产物不入库
+node_modules/
+src/vangogh/admin/web/dist/
+
+# 项目用 npm，唯一 lockfile 是 package-lock.json；防止误跑 pnpm 落盘
+src/vangogh/admin/web/pnpm-lock.yaml
+src/vangogh/admin/web/pnpm-workspace.yaml
+
+# plugin / skill 发布产物（由 scripts/build_plugin_release.sh 生成，不入库）
+static/download/claude-plugin/
+static/download/codex-plugin/
+static/download/openclaw-plugin/
+static/download/skill-vangogh-operate/
+
+# 本地素材（admin web 未引用，无需入仓）
+static/assets/
+
+# codebase-to-course 生成的交互式课程（本地产物，不入库）
+vangogh-course/
+
+# Claude Code / Cursor 本地配置
+.agents/
+.cursor/
+.claude/
+
+# 日志
+.logs/
+.runtime/
+
+# 本地示范业务库（make demo-data 生成）
+data/
