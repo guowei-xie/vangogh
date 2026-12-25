@@ -87,3 +87,22 @@ def test_timebase_offers_both_bases_and_they_are_distinguishable():
     # 两者都是 naive（库里的列都是 naive DATETIME，混入 aware 会直接抛比较错）
     assert timebase.now_db().tzinfo is None
     assert timebase.now_utc().tzinfo is None
+
+
+def test_utc_iso_and_db_to_utc_are_consistent_across_timezones(monkeypatch: pytest.MonkeyPatch):
+    """naive UTC 列返回时必须带 Z；DB 基准的时间窗要先折算才能去筛它。"""
+    import time
+    from datetime import datetime
+
+    from vangogh.common.timebase import db_to_utc, utc_iso
+
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    time.tzset()
+    try:
+        utc = db_to_utc(datetime(2026, 12, 25, 1, 30))
+        assert utc == datetime(2026, 12, 24, 17, 30)
+        assert utc_iso(utc) == "2026-12-24T17:30:00Z"
+        assert utc_iso(None) is None
+    finally:
+        monkeypatch.undo()
+        time.tzset()

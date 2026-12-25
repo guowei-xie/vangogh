@@ -49,6 +49,19 @@ def now_utc() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+def utc_iso(ts: datetime | None) -> str | None:
+    """naive UTC 列 → 带 ``Z`` 的 ISO 串，供接口返回。
+
+    不带时区标记的话，前端会把它当本地时间，稳定早一个时区。
+    """
+    return ts.isoformat() + "Z" if ts is not None else None
+
+
+def db_to_utc(ts: datetime) -> datetime:
+    """DB 基准的 naive 时间 → naive UTC，用于拿时间窗去筛 Python 侧写入的列。"""
+    return ts.astimezone(UTC).replace(tzinfo=None)
+
+
 def now_db() -> datetime:
     """与 ``func.now()`` 同基准的「现在」（进程所在时区）。
 

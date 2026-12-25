@@ -25,7 +25,7 @@ from vangogh.common.models import (
     Token,
     TokenRolePack,
 )
-from vangogh.common.timebase import now_db
+from vangogh.common.timebase import db_to_utc, now_db, utc_iso
 
 from .metrics import _delta_pct, _iso, _ms, _ok_sum, _rate, _round1, _slow_sum
 from .scopes import ClientScope
@@ -319,8 +319,8 @@ async def roles_stats(
             )
             .join(RolePack, RolePack.id == RolePackVersion.role_pack_id)
             .where(RolePackVersion.released_at.isnot(None))
-            .where(RolePackVersion.released_at >= scope.start)
-            .where(RolePackVersion.released_at < scope.end)
+            .where(RolePackVersion.released_at >= db_to_utc(scope.start))
+            .where(RolePackVersion.released_at < db_to_utc(scope.end))
             .order_by(RolePackVersion.released_at)
         )
     ).all()
@@ -339,7 +339,7 @@ async def roles_stats(
             {
                 "role_code": code,
                 "version": version,
-                "released_at": released_at.isoformat() if released_at else None,
+                "released_at": utc_iso(released_at),
             }
             for code, version, released_at in releases
         ],

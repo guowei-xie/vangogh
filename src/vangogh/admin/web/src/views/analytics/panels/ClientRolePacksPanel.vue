@@ -119,7 +119,7 @@ import { sectionStateOf, type PanelState } from '../../../composables/usePanelSt
 import { exportCsv } from '../../../composables/useListView'
 import { baseAxisOption, chartSplitColor } from '../../../utils/chartTheme'
 import { auditLink, type AuditDrill } from '../../../utils/auditLink'
-import { formatDateTime, formatMs, formatNum, formatPct } from '../../../utils/format'
+import { formatDate, formatDateTime, formatMs, formatNum, formatPct } from '../../../utils/format'
 
 const props = defineProps<{
   data: ClientRolePacksResp | null
@@ -158,7 +158,7 @@ const releaseMarkLine = computed(() => {
       fontSize: 10,
     },
     data: releases.map((r) => ({
-      xAxis: (r.released_at ?? '').slice(0, 10),
+      xAxis: r.released_at ? formatDate(r.released_at) : '',
       name: `${r.role_code} ${r.version}`,
     })),
   }

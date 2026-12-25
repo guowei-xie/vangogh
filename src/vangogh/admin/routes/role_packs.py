@@ -28,6 +28,7 @@ from vangogh.common.models import (
     SystemPromptDef,
     TokenRolePack,
 )
+from vangogh.common.timebase import utc_iso
 
 _RP_READ = Depends(require_perm("role_packs.read"))
 _RP_WRITE = Depends(require_perm("role_packs.write"))
@@ -187,8 +188,8 @@ async def get_role_pack(
                 "status": v.status,
                 "checksum": v.checksum,
                 "change_summary": v.change_summary,
-                "released_at": v.released_at,
-                "ever_released_at": v.ever_released_at,
+                "released_at": utc_iso(v.released_at),
+                "ever_released_at": utc_iso(v.ever_released_at),
                 "pinned_count": pinned_count_by_version.get(v.version, 0),
                 "stale_refs": stale_by_version.get(v.version, []),
                 "stale_ref_count": len(stale_by_version.get(v.version, [])),
