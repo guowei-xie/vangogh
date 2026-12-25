@@ -1,6 +1,7 @@
 """单进程内存限流。多副本部署需另行设计跨进程计数。"""
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from threading import Lock
@@ -50,31 +51,57 @@ class TokenBucket:
             m.append(now)
 
 
-_default = TokenBucket()
+class BurstLimiter:
+    """MCP 通道限流：令牌桶（允许短时突发）+ 分钟级滑动窗口。
+
+    令牌桶：容量 burst，每秒补 rate 个；桶空即拒。分钟窗口：60 秒内最多 per_minute 次。
+    rate 为 None 时只看分钟窗口（非取数类工具）。单进程内存实现，多副本需换跨进程计数。
+    """
+
+    def __init__(self) -> None:
+        self._tokens: dict[str, tuple[float, float]] = {}  # key -> (剩余令牌, 上次补充时刻)
+        self._min: dict[str, deque[float]] = {}
+        self._lock = Lock()
+
+    def check(self, key: str, *, rate: int | None, burst: int, per_minute: int) -> None:
+        now = time.monotonic()
+        with self._lock:
+            m = self._min.setdefault(key, deque())
+            while m and now - m[0] > 60:
+                m.popleft()
+            if len(m) >= per_minute:
+                retry = max(1, int(60 - (now - m[0])) + 1)
+                raise RateLimited(retry_after=retry, window_sec=60, limit=per_minute)
+            if rate is not None:
+                tokens, last = self._tokens.get(key, (float(burst), now))
+                tokens = min(float(burst), tokens + (now - last) * rate)
+                if tokens < 1:
+                    retry = max(1, math.ceil((1 - tokens) / rate))
+                    self._tokens[key] = (tokens, now)
+                    raise RateLimited(retry_after=retry, window_sec=1, limit=rate)
+                self._tokens[key] = (tokens - 1, now)
+            m.append(now)
 
 
-# 自检 / 路由探针类工具的 User-Agent 前缀，命中时旁路限流，避免它们探测多张表 / 多角色
-# 时把自己限流。仅识别已知前缀，token 鉴权仍生效。
-# - vangogh-doctor/   ：/vangogh:doctor 自检
-# - vangogh-ask-probe/：/vangogh:ask 闸门的可达性 / 角色变化 / MCP 探活探针
-_BYPASS_UA_PREFIXES: tuple[str, ...] = ("vangogh-doctor/", "vangogh-ask-probe/")
+_mcp = BurstLimiter()
 
+def check_rate(token_hash: str, *, hits_backend: bool) -> None:
+    """MCP 工具调用限流（REST 与 JSON-RPC 两条通道共用，入口在 tool_audit.execute_tool）。
 
-def is_bypass_user_agent(user_agent: str | None) -> bool:
-    if not user_agent:
-        return False
-    return any(user_agent.startswith(p) for p in _BYPASS_UA_PREFIXES)
-
-
-def check_rate(token_hash: str, user_agent: str | None = None) -> None:
-    if is_bypass_user_agent(user_agent):
-        return
+    ``hits_backend`` 取自 ``ToolDef``：取数类工具按令牌桶严格限流，其余只受宽松的分钟上限。
+    不再按 User-Agent 豁免：请求头谁都能改，豁免等于没有限流。原先需要豁免的
+    自检与探测都是非取数类工具，现在落在宽松的分钟上限里，自然不会被误伤。
+    """
     cfg = get_config().rate_limit
-    _default.check(token_hash, cfg.per_second, cfg.per_minute)
+    if hits_backend:
+        _mcp.check(f"{token_hash}:data", rate=cfg.per_second, burst=cfg.burst,
+                   per_minute=cfg.per_minute)
+    else:
+        _mcp.check(f"{token_hash}:meta", rate=None, burst=0, per_minute=cfg.meta_per_minute)
 
 
 # 对外取数服务（/api/v1）独立桶：与 MCP token 计数隔离。
-# 限流键为 app_id（应用级共享限额，多 key 共享一个桶）——限流保护的是后端 DuckDB。
+# 限流键为 app_id（应用级共享限额，多 key 共享一个桶）——限流保护的是后端业务库。
 _external = TokenBucket()
 
 

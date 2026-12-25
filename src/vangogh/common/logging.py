@@ -1,4 +1,4 @@
-"""结构化日志。PRD §13.1。"""
+"""结构化日志。"""
 from __future__ import annotations
 
 import logging

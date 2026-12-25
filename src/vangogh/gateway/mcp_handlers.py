@@ -1,19 +1,22 @@
-"""MCP 工具的业务实现。PRD §9.1。"""
+"""MCP 工具的业务实现。"""
 from __future__ import annotations
 
+import asyncio
+import re
 from typing import Any
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlglot import expressions as exp
 
-from vangogh.admin.services import change_proposal_svc, feedback_material_svc
-from vangogh.common import lark_notify
+from vangogh.admin.services import feedback_material_svc
+from vangogh.common import business_store, lark_notify
 from vangogh.common.asset_validation import validate_asset_payload
 from vangogh.common.auth import TokenCtx, resolve_role
 from vangogh.common.config import get_config
-from vangogh.common.errors import VangoghError, TemplateNotFound
-from vangogh.common.hashing import sha256_hex
+from vangogh.common.errors import TemplateNotFound, TemplateNotInRole, VangoghError
+from vangogh.common.hashing import canonical_json, sha256_hex
 from vangogh.common.models import (
     Feedback,
     RolePack,
@@ -26,107 +29,146 @@ from vangogh.common.sql_guard import RoleACL
 from vangogh.gateway.acl import load_role_acl
 from vangogh.gateway.audit import truncate_params, write_audit
 from vangogh.gateway.business_db import execute_select
+from vangogh.gateway.instructions import ROLE_CODE_BRIEF
 from vangogh.gateway.query_service import (
     QueryActor,
+    ResultLimits,
     describe_table_for_acl,
     list_tables_for_acl,
     load_tables_meta,
     render_template_row,
     run_guarded_select,
 )
-from vangogh.gateway.registry import ToolDef
+from vangogh.gateway.registry import READ_ONLY, ToolAnnotations, ToolDef
+from vangogh.gateway.request_meta import current_request_meta
 from vangogh.gateway.role_pack import fetch_manifest_for, list_user_role_packs
+from vangogh.gateway.usage_digest import load_usage_digest
+
+#: check_role_reachability：本地表探测的并发上限与总时限（秒）
+PROBE_CONCURRENCY = 4
+PROBE_TOTAL_TIMEOUT_S = 20.0
 
 
-class ListRolePacksReq(BaseModel):
+class _Req(BaseModel):
+    """所有工具请求的基类：不认识的参数直接报错（BAD_REQUEST 里列出可用参数名）。
+
+    以前多余参数会被静默丢掉，模型把 ``table_name`` 写成 ``tabel`` 也不报错，只会拿到
+    「缺少必填参数」或者干脆按默认值跑，排查时看不出是参数名写错了。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+
+def _role_code_field() -> Any:
+    return Field(description=ROLE_CODE_BRIEF)
+
+
+def _also_required(*names: str):
+    """schema 里标成必填、但校验仍交给 handler（保留原有的业务错误码与提示）。"""
+
+    def extra(schema: dict[str, Any]) -> None:
+        req = schema.setdefault("required", [])
+        req.extend(n for n in names if n not in req)
+
+    return extra
+
+
+class ListRolePacksReq(_Req):
     pass
 
 
-class GetRolePackReq(BaseModel):
-    role_code: str
-    local_version: str | None = None
+class GetRolePackReq(_Req):
+    role_code: str = _role_code_field()
+    local_version: str | None = Field(
+        default=None,
+        description="本地缓存的角色包版本号；与服务端一致时只返回 not_modified，省去整份 manifest",
+    )
 
 
-class RoleScopedReq(BaseModel):
-    role_code: str
+class RoleScopedReq(_Req):
+    role_code: str = _role_code_field()
 
 
 class DescribeTableReq(RoleScopedReq):
     # 同时接受 `table` 与 `table_name`：与角色包 ACL JSON 字段名（table_name）对齐，
     # 避免调用方根据 list_tables / get_role_pack 的输出直接构造请求时被字段名差异绊倒。
-    table: str = Field(validation_alias=AliasChoices("table", "table_name"))
+    table: str = Field(
+        validation_alias=AliasChoices("table", "table_name"),
+        description="表名，取 list_tables 返回的 name，不带库名前缀（也接受参数名 table_name）",
+    )
 
 
 class RunTemplateReq(RoleScopedReq):
-    template_id: str
-    params: dict[str, Any] = Field(default_factory=dict)
+    template_id: str = Field(
+        description=(
+            "SQL 模板编号，取角色说明（角色技能或会话注入）里列出的模板编号；只能用当前角色的模板，"
+            "填错时报错会列出该角色全部可用模板"
+        ),
+    )
+    params: dict[str, Any] = Field(
+        default_factory=dict,
+        description="模板参数，键和类型按该模板的 params_schema 填；参数不合法时报 TEMPLATE_PARAM_INVALID 并给出可选值样例",
+    )
 
 
 class RunQueryReq(RoleScopedReq):
-    sql: str
+    sql: str = Field(
+        description=(
+            "一条只读 SELECT。本地业务库的方言与引号写法见服务说明，字符串一律用单引号；"
+            "不要带库名前缀；一条 SQL 只能引用同一数据源的表；不写 LIMIT 时网关自动加"
+        ),
+    )
 
 
 class SubmitFeedbackReq(RoleScopedReq):
-    batch_id: str
-    source_session_hash: str | None = None
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra=_also_required("session_scenario", "expected_outcome", "candidates"),
+    )
+    batch_id: str = Field(
+        min_length=1, max_length=64,
+        description=(
+            "本批反馈的编号，最多 64 字符，建议「时间:角色:随机后缀」。同一 token 用同一编号重复提交"
+            "同样的内容按幂等处理；内容不同会报 FEEDBACK_BATCH_CONFLICT"
+        ),
+    )
+    source_session_hash: str | None = Field(
+        default=None, description="来源会话的哈希，用于把同一会话的多批反馈串起来；可不填",
+    )
     # 批次级上下文：data-collector 强制生成；后端二次校验，留 None 兜底防 Pydantic 抛 422
-    session_scenario: str | None = None
-    expected_outcome: str | None = None
-    candidates: list[dict[str, Any]] = Field(default_factory=list)
+    session_scenario: str | None = Field(
+        default=None,
+        description="本轮会话的需求、问题与现状摘要（必填，最多 2000 字）",
+    )
+    expected_outcome: str | None = Field(
+        default=None,
+        description="期望效果与可验证的验收条件（必填，最多 1000 字）",
+    )
+    candidates: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "候选变更，1 到 5 条。每条必须有 id、category、summary、diff_or_new；"
+            "category 取 metric / sql_template / method / table_doc / infra_bug"
+        ),
+    )
+    ops_notes: Any = Field(
+        default=None,
+        description="给运营看的备注；网关不使用，可不填（兼容反馈暂存文件原样提交）",
+    )
 
 
-class GetSystemAgentReq(BaseModel):
-    name: str
-    local_checksum: str | None = None
-
-
-class ListPendingChangeProposalsReq(BaseModel):
-    target_kind: str | None = None
-    limit: int = Field(default=20, ge=1, le=20)
-
-
-class GetChangeProposalReq(BaseModel):
-    proposal_id: int
-
-
-class SubmitChangeProposalRevisionReq(BaseModel):
-    proposal_id: int
-    payload: dict[str, Any]
-    agent_label: str
-    model_name: str | None = None
-    rationale: str | None = None
-
-
-class ListFeedbackMaterialsReq(BaseModel):
-    target_kind: str | None = None
-    status: str | None = None
-    limit: int = Field(default=20, ge=1, le=20)
-
-
-class GetFeedbackMaterialReq(BaseModel):
-    material_id: int
-
-
-class ProposeFromFeedbackMaterialReq(BaseModel):
-    material_id: int
-    target_kind: str
-    target_code: str
-    kind: str
-    payload: dict[str, Any]
-    agent_label: str
-    model_name: str | None = None
-    rationale: str | None = None
-
-
-class ArchiveFeedbackMaterialReq(BaseModel):
-    material_id: int
-    actor: str
-    reason: str | None = None
+class GetSystemAgentReq(_Req):
+    name: str = Field(description="全局 agent 名称，如 data-collector")
+    local_checksum: str | None = Field(
+        default=None, description="本地副本的校验和；与服务端一致时只返回 not_modified",
+    )
 
 
 # source_client 仅作埋点，不参与合并语义判定。
 _PREF_SOURCE_CLIENTS = ("claude", "codex", "cursor", "admin", "unknown")
-_PREF_MAX_BYTES = 20 * 1024
+# 偏好上限按「字」计（与客户端 _shared/sync_pref.PREF_MAX_CHARS 一致）：偏好每个会话都会
+# 原样注入给模型，太长既占上下文也不利于用户自己维护。只拦**新写入**，存量超长的照常可读。
+_PREF_MAX_CHARS = 1000
 _PREF_REVISIONS_KEEP = 20
 
 
@@ -136,27 +178,42 @@ def _normalize_source_client(value: str | None) -> str:
     return "unknown"
 
 
-class GetPreferenceReq(BaseModel):
-    local_version: int | None = None
+_SOURCE_CLIENT_DESC = "写入方客户端，取 claude / codex，只用于统计；可不填"
 
 
-class PutPreferenceReq(BaseModel):
-    content: str
-    base_version: int
-    source_client: str | None = None
+class GetPreferenceReq(_Req):
+    local_version: int | None = Field(
+        default=None, description="本地已同步的版本号；与服务端一致时只返回 not_modified",
+    )
 
 
-class SetPreferenceSyncReq(BaseModel):
-    enabled: bool
-    source_client: str | None = None
+class PutPreferenceReq(_Req):
+    content: str = Field(description=f"完整的偏好 markdown（整份替换，不是追加），最多 {_PREF_MAX_CHARS} 字")
+    base_version: int = Field(
+        description="本次修改基于的服务端版本号；服务端已被别处改过时返回 PREF_CONFLICT，先重新拉取再合并",
+    )
+    source_client: str | None = Field(default=None, description=_SOURCE_CLIENT_DESC)
+
+
+class SetPreferenceSyncReq(_Req):
+    enabled: bool = Field(description="true 开启跨设备同步，false 关闭（关闭后客户端不再拉取或推送）")
+    source_client: str | None = Field(default=None, description=_SOURCE_CLIENT_DESC)
 
 
 # ----------------------------- 工具实现 -----------------------------
 
+class GetUsageDigestReq(_Req):
+    days: int = Field(default=30, ge=1, le=90, description="统计最近多少天的取数记录，1 到 90，默认 30")
+    max_sql_samples: int = Field(
+        default=30, ge=0, le=50,
+        description="最多返回多少条去重后的 SQL 原文样本，0 到 50，默认 30；填 0 只要统计数字",
+    )
+
+
 async def list_role_packs(
     session: AsyncSession, ctx: TokenCtx, _: ListRolePacksReq
 ) -> list[dict[str, str]]:
-    return await list_user_role_packs(session, ctx.role_pack_ids)
+    return await list_user_role_packs(session, ctx.role_pack_ids, ctx.token_id)
 
 
 async def get_role_pack(
@@ -172,10 +229,31 @@ async def get_role_pack(
 async def list_tables(
     session: AsyncSession, ctx: TokenCtx, req: RoleScopedReq
 ) -> list[dict[str, Any]]:
-    """列出当前角色 ACL 内的所有业务表元数据；投影实现见 query_service。"""
+    """列出当前角色 ACL 内的所有业务表；投影实现见 query_service。
+
+    MCP 通道只给一句话简介：完整说明可能很长，几十张表叠起来会占满上下文，
+    选好表之后要细节用 describe_table。对外接口仍返回完整 description。
+    """
     role = await resolve_role(session, ctx, req.role_code)
     acl = await load_role_acl(session, role)
-    return await list_tables_for_acl(session, acl)
+    tables = await list_tables_for_acl(session, acl)
+    return [{**t, "description": brief_description(t.get("description") or "")} for t in tables]
+
+
+_BRIEF_MAX_CHARS = 80
+_SENTENCE_END = re.compile(r"[。！？!?\n]|；|;\s|\.\s")
+
+
+def brief_description(text: str) -> str:
+    """取首句，最多 80 字；后面还有内容时以省略号结尾，让模型知道还有下文。"""
+    text = text.strip()
+    m = _SENTENCE_END.search(text)
+    first, rest = (text[: m.start()].strip(), text[m.end():].strip()) if m else (text, "")
+    if not first:
+        first, rest = text, ""
+    if len(first) > _BRIEF_MAX_CHARS:
+        return first[:_BRIEF_MAX_CHARS] + "…"
+    return first + ("…" if rest else "")
 
 
 async def check_role_reachability(
@@ -183,11 +261,10 @@ async def check_role_reachability(
 ) -> dict[str, Any]:
     """对当前角色 ACL 内所有表跑 LIMIT 0 探针，返回可达性快照。
 
-    设计动机：调用方（典型场景：/vangogh:ask 的 READY 块）需要在第一次取数前就
+    设计动机：调用方（典型场景：客户端 ask 命令的准备阶段）需要在第一次取数前就
     知道"元数据登记但底层不可达"的表清单，避免按预设 SQL 调用后才发现塌方。
 
-    探针选择 ``SELECT 1 FROM <table> LIMIT 0``，DuckDB 会在优化阶段跳过实际扫描，
-    只走 catalog 解析；命中 BACKEND_TABLE_MISSING / BACKEND_COLUMN_MISSING /
+    探针选择 ``SELECT 1 FROM `<table>` LIMIT 0``，引擎只做表解析不扫数据；命中 BACKEND_TABLE_MISSING / BACKEND_COLUMN_MISSING /
     BACKEND_SQL_ERROR / BUSINESS_DB_UNAVAILABLE 等错误码会被原样收集，调用方
     可直接读取 hint 字段做下一步处置。
 
@@ -199,47 +276,74 @@ async def check_role_reachability(
     role = await resolve_role(session, ctx, req.role_code)
     acl = await load_role_acl(session, role)
     meta_rows = await load_tables_meta(session, acl.allowed_tables.keys())
-    tables_ok: list[str] = []
-    tables_unreachable: list[dict[str, Any]] = []
+    results: dict[str, dict[str, Any] | None] = {}
+    probes: dict[str, str] = {}
 
-    # 串行探针：DuckDB 一个 worker 串行也只需 ~50ms/表，4-8 张表足够快；
-    # 并发反而要面对线程池调度与连接池占用，先串行求稳。
     for table in sorted(acl.allowed_tables.keys()):
-        # 远程数据源的表不打本地 DuckDB（那只会误报 BACKEND_TABLE_MISSING），
+        # 远程数据源的表不打本地业务库（那只会误报 BACKEND_TABLE_MISSING），
         # 也不发远端请求（探活跑在每次会话启动，会烧掉远端限流配额）——
         # 只校验 config 段可用；真实故障留给查询时的可枚举错误码兜住。
         mr = meta_rows.get(table)
         if mr is not None and not mr.enabled:
-            tables_unreachable.append({
+            results[table] = {
                 "table": table,
                 "code": "TABLE_ARCHIVED",
                 "hint": f"表 {table} 已下线，请从角色包授权中移除",
-            })
+            }
             continue
         if mr is not None and mr.source_code:
             cfg = get_config().data_sources.get(mr.source_code)
             if cfg is not None and cfg.enabled and cfg.base_url:
-                tables_ok.append(table)
+                results[table] = None
             else:
-                tables_unreachable.append({
+                results[table] = {
                     "table": table,
                     "code": "DATA_SOURCE_UNAVAILABLE",
                     "hint": f"远程数据源 {mr.source_code} 未配置或未启用"
                     f"（config.ini [data_source.{mr.source_code}]）",
-                })
+                }
             continue
-        # ACL 表名已是注册键，由 load_role_acl 给出，无外部输入，f-string 安全。
-        probe_sql = f"SELECT 1 FROM {table} LIMIT 0"
-        try:
-            await execute_select(probe_sql)
-            tables_ok.append(table)
-        except VangoghError as e:
-            entry: dict[str, Any] = {"table": table, "code": e.code}
-            for k in ("hint", "fix_command", "engine_message_excerpt"):
-                v = (e.details or {}).get(k)
-                if v:
-                    entry[k] = v
-            tables_unreachable.append(entry)
+        # ACL 表名已是注册键，由 load_role_acl 给出，无外部输入；仍交给 sqlglot 按业务库
+        # 方言加引号，让含保留字 / 非 ASCII 的表名也能解析。
+        probes[table] = (
+            exp.select("1").from_(exp.table_(table, quoted=True)).limit(0)
+            .sql(dialect=business_store.dialect())
+        )
+
+    # 本地表并发探测：以前逐表串行，业务库卡住时最坏要「表数 × 单条超时」。现在限并发
+    # （不占满连接池）并设总时限，到点还没回来的表标 PROBE_TIMEOUT。
+    sem = asyncio.Semaphore(PROBE_CONCURRENCY)
+
+    async def _probe(table: str, sql: str) -> None:
+        async with sem:
+            try:
+                await execute_select(sql)
+                results[table] = None
+            except VangoghError as e:
+                entry: dict[str, Any] = {"table": table, "code": e.code}
+                for k in ("hint", "engine_message_excerpt"):
+                    v = (e.details or {}).get(k)
+                    if v:
+                        entry[k] = v
+                results[table] = entry
+
+    tasks = {t: asyncio.ensure_future(_probe(t, sql)) for t, sql in probes.items()}
+    if tasks:
+        _, pending = await asyncio.wait(tasks.values(), timeout=PROBE_TOTAL_TIMEOUT_S)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        for table in tasks:
+            if table not in results:
+                results[table] = {
+                    "table": table,
+                    "code": "PROBE_TIMEOUT",
+                    "hint": f"{PROBE_TOTAL_TIMEOUT_S:g} 秒内没有探测完，业务库可能繁忙或不可达；"
+                    "可稍后重试，持续出现请联系平台运维",
+                }
+
+    tables_ok = [t for t in sorted(results) if results[t] is None]
+    tables_unreachable = [results[t] for t in sorted(results) if results[t] is not None]
 
     return {
         "role_code": req.role_code,
@@ -269,12 +373,18 @@ async def _run_validated_sql(
     *,
     audit_details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """MCP 链路薄封装；完整管道见 gateway/query_service.run_guarded_select。"""
+    """MCP 链路薄封装；完整管道见 gateway/query_service.run_guarded_select。
+
+    结果上限（行数 / 大小 / 单元格）只给模型通道：REST 通道的调用方是脚本，结果进脚本的
+    内存或文件，套上模型上下文的上限只会把取数悄悄截短。通道未知时按模型通道处理。
+    """
     actor = QueryActor(
         token_hash=ctx.token_hash, role_pack_id=role.id, role_code=role.code
     )
+    limits = None if current_request_meta().get("transport") == "rest" else ResultLimits.for_mcp()
     return await run_guarded_select(
-        session, actor, acl, raw_sql, tool_name, audit_details=audit_details
+        session, actor, acl, raw_sql, tool_name,
+        audit_details=audit_details, limits=limits,
     )
 
 
@@ -284,15 +394,13 @@ async def run_template_sql(
     role = await resolve_role(session, ctx, req.role_code)
     acl = await load_role_acl(session, role)
     manifest, _, _ = await fetch_manifest_for(session, ctx, role)
-    allowed_template_ids = {
-        item.get("id") for item in manifest.get("sql_templates", []) if item.get("id")
+    allowed_templates = {
+        item["id"]: str(item.get("name") or "")
+        for item in manifest.get("sql_templates", []) if item.get("id")
     }
-    if req.template_id not in allowed_template_ids:
-        raise VangoghError(
-            "TEMPLATE_NOT_IN_ROLE",
-            f"模板 {req.template_id} 未配置到角色包 {role.code}",
-            403,
-        )
+    if req.template_id not in allowed_templates:
+        # 带上可用模板：模型看不到角色包本身，Codex 端的模板文件也按哈希命名，报错是它能拿到清单的地方
+        raise TemplateNotInRole(req.template_id, role.code, allowed_templates)
     # 角色包负责暴露可用模板；实际执行时仍要求资产 enabled。
     row = (
         await session.execute(
@@ -304,7 +412,7 @@ async def run_template_sql(
     if row is None:
         raise TemplateNotFound(req.template_id)
     sql = await render_template_row(session, acl, row, req.params)
-    # 记下模板 code：审计只存 SQL 哈希，不记这一项就无法统计「哪些模板被用得最多」。
+    # 记下模板 code：SQL 原文是渲染后的，不记这一项就无法统计「哪些模板被用得最多」。
     # 一并记 params：渲染层是注入面，出事时要能从审计日志复原一次调用的入参。
     return await _run_validated_sql(
         session,
@@ -394,6 +502,14 @@ def _validate_feedback_candidates(candidates: list[dict[str, Any]]) -> None:
                 f"candidate[{idx}] 缺字段: {','.join(missing)}",
                 422,
                 {"index": idx, "missing": missing},
+            )
+        non_text = [f for f in ("summary", "diff_or_new") if not isinstance(c[f], str)]
+        if non_text:
+            raise VangoghError(
+                "FEEDBACK_BAD_SHAPE",
+                f"candidate[{idx}] 字段须为文本: {','.join(non_text)}",
+                422,
+                {"index": idx, "fields": non_text},
             )
         cat = c["category"]
         if cat == "preference":
@@ -525,12 +641,25 @@ async def submit_feedback(
     _validate_feedback_candidates(req.candidates)
     scenario, outcome = _validate_session_context(req)
 
-    # batch_id 幂等：客户端重试时不会重复写入同一批反馈
+    candidates = [feedback_material_svc.strip_reviewer_keys(c) for c in req.candidates]
+    # batch_id 幂等：同一 token 重试同一批时不重复入库。判重范围限定在本 token——
+    # 批次号是客户端按「时间 + 角色」生成的，两个人同一分钟提交同一角色会撞号，
+    # 以前全局判重会把后一个人的反馈静默丢掉、还回给他别人的 feedback_id。
     existing = (
         await session.execute(
-            select(Feedback).where(Feedback.batch_id == req.batch_id)
+            select(Feedback)
+            .where(Feedback.batch_id == req.batch_id)
+            .where(Feedback.token_hash == ctx.token_hash)
         )
     ).scalars().first()
+    if existing is not None and canonical_json(existing.candidates_json) != canonical_json(candidates):
+        raise VangoghError(
+            "FEEDBACK_BATCH_CONFLICT",
+            f"批次号 {req.batch_id} 已经提交过另一批内容不同的反馈。"
+            "如果这是新的一批，请换一个批次号（例如加随机后缀）后重新提交；如果是重试，请原样提交上一次的内容。",
+            409,
+            {"batch_id": req.batch_id, "feedback_id": existing.id},
+        )
     if existing is not None:
         await _add_submit_feedback_audit(
             session,
@@ -552,7 +681,8 @@ async def submit_feedback(
         user_label=ctx.user_label,
         role_pack_id=role.id,
         batch_id=req.batch_id,
-        candidates_json=req.candidates,
+        # 审批人修正字段只能由审批写入，提交时剥掉防伪造
+        candidates_json=candidates,
         session_scenario=scenario,
         expected_outcome=outcome,
         status="new",
@@ -609,121 +739,6 @@ async def get_system_agent(
         "checksum": row.checksum,
         "content_md": row.content_md,
     }
-
-
-# ----------------------------- 提案池 -----------------------------
-
-async def list_pending_change_proposals(
-    session: AsyncSession,
-    _ctx: TokenCtx,
-    req: ListPendingChangeProposalsReq,
-) -> dict[str, Any]:
-    """供本地 agent 扫描提案池；仅返回 draft / proposed 两种状态。"""
-    items = await change_proposal_svc.list_proposals(
-        session,
-        status=("draft", "proposed"),
-        target_kind=req.target_kind,
-        limit=req.limit,
-    )
-    return {
-        "items": [
-            {
-                "proposal_id": r["id"],
-                "source_feedback_id": r["source_feedback"],
-                "created_by": r["created_by"],
-                "target_kind": r["target_kind"],
-                "target_code": r["target_code"],
-                "kind": r["kind"],
-                "summary": r["summary"],
-                "status": r["status"],
-                "revision_count": r["revision_count"],
-                "latest_revision": r["latest_revision"],
-            }
-            for r in items
-        ]
-    }
-
-
-async def get_change_proposal(
-    session: AsyncSession, _ctx: TokenCtx, req: GetChangeProposalReq
-) -> dict[str, Any]:
-    """agent 拉这一个就有完整上下文：proposal + base_payload + revisions。"""
-    return await change_proposal_svc.get_proposal(session, req.proposal_id)
-
-
-async def submit_change_proposal_revision(
-    session: AsyncSession,
-    _ctx: TokenCtx,
-    req: SubmitChangeProposalRevisionReq,
-) -> dict[str, Any]:
-    """本地 agent 推送合并提案；不会自动 apply，运营在后台确认。"""
-    revision = await change_proposal_svc.add_revision(
-        session,
-        proposal_id=req.proposal_id,
-        source="agent",
-        author=req.agent_label,
-        payload=req.payload,
-        rationale=req.rationale,
-        model_name=req.model_name,
-    )
-    return {"revision_id": revision.id, "proposal_status": "proposed"}
-
-
-# ----------------------------- 反馈素材池 -----------------------------
-
-async def list_feedback_materials(
-    session: AsyncSession,
-    _ctx: TokenCtx,
-    req: ListFeedbackMaterialsReq,
-) -> dict[str, Any]:
-    """供 Agent 扫描素材池；默认排除 archived，但包含 consumed。"""
-    items = await feedback_material_svc.list_materials(
-        session,
-        status=req.status,
-        target_kind=req.target_kind,
-        limit=req.limit,
-    )
-    return {"items": items}
-
-
-async def get_feedback_material(
-    session: AsyncSession, _ctx: TokenCtx, req: GetFeedbackMaterialReq
-) -> dict[str, Any]:
-    return await feedback_material_svc.get_material(session, req.material_id)
-
-
-async def propose_from_feedback_material(
-    session: AsyncSession,
-    ctx: TokenCtx,
-    req: ProposeFromFeedbackMaterialReq,
-) -> dict[str, Any]:
-    """提交人取已验证 token，不采信客户端自报的 agent_label（那是拟稿的 agent）。"""
-    return await feedback_material_svc.propose_from_material(
-        session,
-        material_id=req.material_id,
-        target_kind=req.target_kind,
-        target_code=req.target_code,
-        kind=req.kind,
-        payload=req.payload,
-        agent_label=req.agent_label,
-        created_by=ctx.actor_label,
-        model_name=req.model_name,
-        rationale=req.rationale,
-    )
-
-
-async def archive_feedback_material(
-    session: AsyncSession,
-    _ctx: TokenCtx,
-    req: ArchiveFeedbackMaterialReq,
-) -> dict[str, Any]:
-    row = await feedback_material_svc.archive_material(
-        session,
-        material_id=req.material_id,
-        actor=req.actor,
-        reason=req.reason,
-    )
-    return {"ok": True, "material_id": row.id, "status": row.status}
 
 
 # ----------------------------- 个人偏好同步 -----------------------------
@@ -809,12 +824,12 @@ async def put_preference(
     session: AsyncSession, ctx: TokenCtx, req: PutPreferenceReq
 ) -> dict[str, Any]:
     """乐观锁写入偏好。base_version 与 server 不一致返 PREF_CONFLICT。"""
-    if len(req.content.encode("utf-8")) > _PREF_MAX_BYTES:
+    if len(req.content.strip()) > _PREF_MAX_CHARS:
         raise VangoghError(
             "PREF_TOO_LARGE",
-            f"偏好内容超过 {_PREF_MAX_BYTES} 字节上限，请先整理",
+            f"偏好内容 {len(req.content.strip())} 字，超过 {_PREF_MAX_CHARS} 字上限，请精简后再写入",
             422,
-            {"max_bytes": _PREF_MAX_BYTES},
+            {"max_chars": _PREF_MAX_CHARS},
         )
     source_client = _normalize_source_client(req.source_client)
     new_hash = sha256_hex(req.content)
@@ -830,13 +845,9 @@ async def put_preference(
         if req.base_version != 0:
             raise VangoghError(
                 "PREF_CONFLICT",
-                "首次写入要求 base_version=0",
+                "服务端还没有偏好，首次写入时 base_version 要填 0",
                 422,
-                {
-                    "server_version": 0,
-                    "server_content": "",
-                    "server_hash": "",
-                },
+                {"server_version": 0, "server_hash": ""},
             )
         new_version = 1
         session.add(
@@ -850,24 +861,23 @@ async def put_preference(
             )
         )
     else:
-        if req.base_version != row.version:
-            raise VangoghError(
-                "PREF_CONFLICT",
-                f"base_version={req.base_version} 落后于 server.version={row.version}",
-                422,
-                {
-                    "server_version": row.version,
-                    "server_content": row.content,
-                    "server_hash": row.content_hash,
-                },
-            )
-        # 内容未变：直接幂等返回，不递增 version、不落 revision
+        # 内容与服务端相同：不论 base_version 是多少都算已同步。客户端首次同步时本地
+        # 版本号是 0，若这里先判版本，两边内容一样也会被判冲突。
         if row.content_hash == new_hash:
             return {
                 "status": "unchanged",
                 "version": row.version,
                 "hash": row.content_hash,
             }
+        if req.base_version != row.version:
+            raise VangoghError(
+                "PREF_CONFLICT",
+                f"服务端偏好已被更新（当前版本 {row.version}，你基于的是 {req.base_version}）；"
+                "先用 get_preference 拉取最新内容，合并后再写",
+                422,
+                # 不带服务端原文：偏好是个人语料，错误体会进日志和审计；需要时 get_preference 取
+                {"server_version": row.version, "server_hash": row.content_hash},
+            )
         new_version = row.version + 1
         row.content = req.content
         row.content_hash = new_hash
@@ -914,132 +924,159 @@ async def set_preference_sync(
     return {"status": "ok", "enabled": req.enabled}
 
 
+async def get_usage_digest(
+    session: AsyncSession, ctx: TokenCtx, req: GetUsageDigestReq
+) -> dict[str, Any]:
+    """当前 token 最近 N 天成功取数的使用摘要，供客户端梳理个人偏好时参考。"""
+    return await load_usage_digest(
+        session, ctx.token_hash, days=req.days, max_sql_samples=req.max_sql_samples
+    )
+
+
 # ----------------------------- 工具注册表 -----------------------------
 
 # 单一事实：REST 路由 `POST /mcp/v1/{tool}` 与 MCP JSON-RPC `tools/list`/`tools/call`
 # 都从这里派生。新增工具只需在此列一行，schema 由 Pydantic 自动反射。
+# 写入类工具的性质标注。按 MCP 规范：destructive=会覆盖/删除已有数据；
+# idempotent=同样参数重复调用不会多产生效果；open_world=会触达本服务之外的系统。
+_WRITE_IDEMPOTENT = ToolAnnotations(read_only=False, idempotent=True)
+_WRITE_OVERWRITE = ToolAnnotations(read_only=False, destructive=True, idempotent=True)
+
 _DEFS: tuple[ToolDef, ...] = (
     ToolDef(
         "list_role_packs",
-        "列出当前 token 授权的全部角色包及版本",
+        "列出当前 token 被授权的全部角色：编码（code）、名称、说明和版本。"
+        "不确定 role_code 填什么时先调它；其它工具的 role_code 必须逐字使用这里返回的 code。"
+        "只返回角色概要；角色的完整内容（指标、模板、表权限）已由客户端在会话启动时注入，不必另取。",
         ListRolePacksReq,
         list_role_packs,
+        annotations=READ_ONLY,
     ),
     ToolDef(
         "get_role_pack",
-        "拉取指定角色包的完整 manifest（含 ACL、metric、method、sql_template 等）；"
-        "传 local_version 命中时返回 not_modified",
+        "客户端脚本专用（只走 REST，模型看不到）：拉取一个角色包的完整内容，包括可查的表与列权限、"
+        "指标口径、分析方法、SQL 模板。数据量大，由客户端在会话启动时缓存并注入；"
+        "传 local_version 且版本未变时只返回 not_modified。",
         GetRolePackReq,
         get_role_pack,
+        annotations=READ_ONLY,
+        model_visible=False,
     ),
     ToolDef(
         "list_tables",
-        "列出当前角色 ACL 内的所有业务表元数据（不含字段明细）",
+        "列出当前角色能查的全部业务表：表名（name）、一句话用途简介、敏感级别、所在数据源（source）和告警。"
+        "取数的第一步，用来决定查哪张表。source=local 的表按服务说明里的本地方言写 SQL，其它 source 按该数据源方言；"
+        "不同 source 的表不能写在同一条 SQL 里。不含列信息，表的完整说明、列名和类型用 describe_table。",
         RoleScopedReq,
         list_tables,
+        annotations=READ_ONLY,
+        hits_backend=True,
     ),
     ToolDef(
         "check_role_reachability",
-        "对当前角色 ACL 内的所有业务表跑 LIMIT 0 探针，"
-        "返回 {tables_ok, tables_unreachable:[{table,code,hint,fix_command?}]}；"
-        "调用方据此在取数前确认数据源可达边界",
+        "逐张检查当前角色能查的表此刻是否可用（只探测，不读数据）。返回 tables_ok（可用的表）和 "
+        "tables_unreachable（不可用的表，每项带 table、code 和处理建议 hint）。"
+        "适合在一次较大的分析开始前确认数据边界，或某张表连复购错时判断是不是数据源问题；"
+        "不要每次取数前都调。不可用的表属于平台问题，告诉用户即可，不要换表硬绕。",
         RoleScopedReq,
         check_role_reachability,
+        annotations=READ_ONLY,
     ),
     ToolDef(
         "describe_table",
-        "返回指定表的字段元数据，列已按 ACL 过滤",
+        "返回一张表的结构：表说明、数据源（source）和列清单（列名、类型、含义），"
+        "只包含当前角色有权限查的列。写 SQL 前用它确认真实列名，不要凭语义猜列名，"
+        "也不要用 SHOW / DESCRIBE / information_schema（会被拒绝）。表名取 list_tables 返回的 name。",
         DescribeTableReq,
         describe_table,
+        annotations=READ_ONLY,
+        hits_backend=True,
     ),
     ToolDef(
         "run_template_sql",
-        "用角色包内登记的 sql_template + 参数渲染并执行只读查询",
+        "用角色包里登记好的 SQL 模板取数：传模板编号和参数，网关渲染成 SQL 后按只读规则执行。"
+        "模板的口径已经过校验，问题能用现成模板回答时优先用它，没有合适模板再用 run_query。"
+        "返回 columns、rows、row_count、total_rows、truncated（为 true 表示结果不完整，最前面的 warning 说明怎么处理）、"
+        "cells_truncated（被截短的单元格数）；正好取满模板自带的 LIMIT 时带 limit_reached；"
+        "远程数据源还会带 source_meta（数据新鲜度）。参数不合法时报 TEMPLATE_PARAM_INVALID 并附可选值样例。",
         RunTemplateReq,
         run_template_sql,
         self_audited=True,
+        annotations=READ_ONLY,
+        hits_backend=True,
     ),
     ToolDef(
         "run_query",
-        "执行只读 SQL（自由文本），经 SQL 安全校验 + ACL 校验 + 自动 LIMIT 后落到业务库",
+        "执行一条自己写的只读 SELECT。网关会先做安全校验和权限校验：只能查当前角色有权限的表和列，"
+        "不能写入，不能多语句；没写 LIMIT 时只取默认行数，写了超过上限会被压到上限，结果总大小也有上限（具体数字见服务使用说明）。"
+        "返回 columns、rows、row_count、total_rows、truncated、cells_truncated（被截短的单元格数）。"
+        "truncated 为 true 表示结果不完整，最前面有 warning，网关截断时 rows 只是前几十行样例：先按 warning 处理"
+        "（加过滤条件、先聚合或减少列）再回答，用户要全量明细时按服务使用说明导出。"
+        "正好取满你自己写的 LIMIT 时 truncated 为 false、limit_reached 为 true，结果是完整的前 N 行。"
+        "列名先用 describe_table 确认；有现成模板时优先用 run_template_sql。",
         RunQueryReq,
         run_query,
         self_audited=True,
+        annotations=READ_ONLY,
+        hits_backend=True,
     ),
     ToolDef(
         "submit_feedback",
-        "上报本轮 data-collector 提炼的候选变更（metric/sql_template/method/table_doc）；"
-        "batch_id 幂等",
+        "把本轮分析中发现的口径问题、可复用经验或平台故障，整理成候选变更上报给运营审核（不会直接改动任何资产）。"
+        "一批 1 到 5 条，每条要有 id、category、summary、diff_or_new；同一 batch_id 原样重复提交按幂等处理，"
+        "内容不同会报 FEEDBACK_BATCH_CONFLICT（换个 batch_id 再交）。"
+        "上报前要先脱敏，不要包含用户的个人偏好原文。返回本批的入库结果。",
         SubmitFeedbackReq,
         submit_feedback,
         self_audited=True,
+        annotations=_WRITE_IDEMPOTENT,
     ),
     ToolDef(
         "get_system_agent",
-        "拉取已发布（active）的全局 system agent markdown；传 local_checksum 命中时返回 not_modified",
+        "客户端脚本专用（只走 REST，模型看不到）：拉取平台下发的全局 agent 提示词（如 data-collector）"
+        "的当前发布版，供客户端在会话启动时同步本地副本；传 local_checksum 且未变化时只返回 not_modified。",
         GetSystemAgentReq,
         get_system_agent,
-    ),
-    ToolDef(
-        "list_pending_change_proposals",
-        "扫描待处理的内容变更提案池（status in draft/proposed）",
-        ListPendingChangeProposalsReq,
-        list_pending_change_proposals,
-    ),
-    ToolDef(
-        "get_change_proposal",
-        "拉取单条变更提案的完整上下文（base_payload + revisions）",
-        GetChangeProposalReq,
-        get_change_proposal,
-    ),
-    ToolDef(
-        "submit_change_proposal_revision",
-        "向已有提案推送一份新的合并稿；不会自动 apply，运营端确认",
-        SubmitChangeProposalRevisionReq,
-        submit_change_proposal_revision,
-    ),
-    ToolDef(
-        "list_feedback_materials",
-        "扫描反馈素材池（默认排除 archived）",
-        ListFeedbackMaterialsReq,
-        list_feedback_materials,
-    ),
-    ToolDef(
-        "get_feedback_material",
-        "拉取单条反馈素材的完整内容",
-        GetFeedbackMaterialReq,
-        get_feedback_material,
-    ),
-    ToolDef(
-        "propose_from_feedback_material",
-        "由反馈素材生成一条变更提案，进入运营审核池",
-        ProposeFromFeedbackMaterialReq,
-        propose_from_feedback_material,
-    ),
-    ToolDef(
-        "archive_feedback_material",
-        "归档一条反馈素材，标记不再消费",
-        ArchiveFeedbackMaterialReq,
-        archive_feedback_material,
+        annotations=READ_ONLY,
+        model_visible=False,
     ),
     ToolDef(
         "get_preference",
-        "拉取当前 token 的个人偏好 markdown；传 local_version 命中时返回 not_modified",
+        "客户端脚本专用（只走 REST，模型看不到）：拉取当前用户的个人偏好（markdown）、版本号和同步开关，"
+        "供客户端同步本地偏好；传 local_version 且未变化时只返回 not_modified。",
         GetPreferenceReq,
         get_preference,
+        annotations=READ_ONLY,
+        model_visible=False,
     ),
     ToolDef(
         "put_preference",
-        "乐观锁写入个人偏好；base_version 与 server 不一致返 PREF_CONFLICT，"
-        "附 server_content 供客户端走冲突合并流程",
+        "客户端脚本专用（只走 REST，模型看不到）：用整份内容替换当前用户的个人偏好（不是追加），最多 1000 字。"
+        "base_version 必须是所基于的服务端版本；服务端已被别处改过时返回 PREF_CONFLICT，"
+        "需先用 get_preference 拉最新内容合并后再写。内容与服务端相同时返回 unchanged。",
         PutPreferenceReq,
         put_preference,
+        annotations=_WRITE_OVERWRITE,
+        model_visible=False,
     ),
     ToolDef(
         "set_preference_sync",
-        "切换当前 token 的偏好同步开关；关闭后客户端不再拉/推",
+        "客户端脚本专用（只走 REST，模型看不到）：打开或关闭当前用户个人偏好的跨设备同步。"
+        "关闭后客户端不再拉取或推送偏好，本地内容保留。返回切换后的开关状态 enabled。",
         SetPreferenceSyncReq,
         set_preference_sync,
+        annotations=_WRITE_IDEMPOTENT,
+        model_visible=False,
+    ),
+    ToolDef(
+        "get_usage_digest",
+        "客户端脚本专用（只走 REST，模型看不到）：返回当前用户最近若干天成功取数的使用摘要，"
+        "包括各角色、表、SQL 模板的调用次数，模板的高频参数值，以及去重后的近期 SQL 原文样本，"
+        "供客户端帮用户梳理个人偏好时参考。只统计本人，一次最多扫描最近 2000 条记录（capped 为 true 表示触顶）。",
+        GetUsageDigestReq,
+        get_usage_digest,
+        annotations=READ_ONLY,
+        model_visible=False,
     ),
 )
 

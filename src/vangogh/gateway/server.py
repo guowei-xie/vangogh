@@ -11,7 +11,7 @@
        POST {gatewayUrl}/mcp/v1
        Authorization: Bearer <token>
        Content-Type: application/json
-       Body: JSON-RPC 2.0 envelope（initialize / tools/list / tools/call / ping）
+       Body: JSON-RPC 2.0 envelope（server/discover / initialize / tools/list / tools/call / ping）
 
 观测性：每个请求自动分配 trace_id，写入 X-Vangogh-Trace-Id 响应头；
 错误体 details.trace_id 也带上，便于客户端日志与服务端日志对齐。
@@ -19,23 +19,23 @@
 from __future__ import annotations
 
 import json
-import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vangogh.common import business_store
 from vangogh.common.auth import authenticate, extract_bearer
 from vangogh.common.config import get_config
 from vangogh.common.db import get_session
-from vangogh.common.errors import VangoghError, InternalError, TokenInvalid
+from vangogh.common.errors import TokenInvalid, VangoghError
 from vangogh.common.logging import get_logger, setup_logging
+from vangogh.gateway.cancellation import ClientGoneError
 from vangogh.gateway.mcp_handlers import TOOL_REGISTRY
 from vangogh.gateway.mcp_jsonrpc import dispatch_jsonrpc
 from vangogh.gateway.middleware import (
@@ -43,14 +43,16 @@ from vangogh.gateway.middleware import (
     error_response,
     trace_id_of,
 )
-from vangogh.gateway.rate_limit import check_rate
-from vangogh.gateway.tool_audit import invoke_tool
+from vangogh.gateway.request_meta import client_label, set_request_meta
+from vangogh.gateway.tool_audit import execute_tool
+
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     cfg = get_config()
     setup_logging(cfg.logging.level)
     yield
+    await business_store.close_pools()
 
 
 app = FastAPI(title="vangogh MCP Gateway", version="0.1.0", lifespan=_lifespan)
@@ -85,20 +87,16 @@ async def _validation_handler(_req: Request, exc: RequestValidationError):
 
 
 async def _auth_dep(
-    request: Request,
     authorization: str | None = Header(default=None),
-    user_agent: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
 ):
-    """FastAPI 依赖项：鉴权 + 限流，作为所有工具路由的前置守卫。
+    """FastAPI 依赖项：鉴权，作为所有工具路由的前置守卫。返回 (ctx, session)。
 
-    返回 (ctx, session) 元组供路由函数解包使用；
-    限流在鉴权成功后执行，避免用无效 token 消耗限流计数。
-    User-Agent 命中 doctor 自检前缀时旁路限流，避免 doctor 自己探测多张表把自己 429。
+    限流不在这里做：它只数**工具调用**（见 rate_limit.check_rate），握手、取工具清单、
+    心跳和通知不计，所以要等知道调的是哪个工具之后再判断。
     """
     raw = extract_bearer(authorization)
     ctx = await authenticate(session, raw)
-    check_rate(ctx.token_hash, user_agent=user_agent)
     return ctx, session
 
 
@@ -121,72 +119,31 @@ async def call_tool(tool: str, request: Request, auth=Depends(_auth_dep)) -> Any
     错误分三层处理：
       1. 请求格式/校验错误 → 400（在 handler 调用前）
       2. VangoghError 业务异常 → 对应 http_status（含 403/404/429 等）
-      3. 未预期异常 → 500，日志中记录堆栈
+      3. 未预期异常 → 500，日志中记录堆栈（归一在 tool_audit.execute_tool 里做，与 MCP 通道同一口径）
     所有错误响应自动带 trace_id；429 自动带 Retry-After / X-RateLimit-Remaining。
     """
     ctx, session = auth
+    set_request_meta(transport="rest", client=client_label(request))
     td = TOOL_REGISTRY.get(tool)
     if td is None:
         return error_response(
             request,
             VangoghError("TOOL_NOT_FOUND", f"工具 {tool} 不存在", 404),
         )
-    req_model = td.req_model
     try:
         body_raw = await request.body()
         payload = json.loads(body_raw) if body_raw else {}
     except json.JSONDecodeError:
+        payload = None
+    if not isinstance(payload, dict):
         return error_response(request, VangoghError("BAD_REQUEST", "无效 JSON", 400))
     try:
-        req = req_model.model_validate(payload)
-    except ValidationError as e:
-        # 把 Pydantic 错误降级为 details.errors[]，避免把内部 schema 类名 / loc 路径
-        # 原样回给调用方；同时给客户端一个稳定 code 与可定位的字段列表。
-        return error_response(
-            request,
-            VangoghError(
-                "BAD_REQUEST",
-                "请求体校验失败",
-                400,
-                {
-                    "errors": [
-                        {"loc": list(err["loc"]), "msg": err["msg"], "type": err["type"]}
-                        for err in e.errors()
-                    ]
-                },
-            ),
-        )
-
-    start = time.monotonic()
-    try:
-        result = await invoke_tool(session, ctx, td, req, transport="rest")
-        log.info(
-            "tool_ok",
-            tool=tool,
-            role=getattr(req, "role_code", None),
-            latency_ms=int((time.monotonic() - start) * 1000),
-            trace_id=trace_id_of(request),
-        )
-        return result
+        return await execute_tool(request, session, ctx, td, payload)
+    except ClientGoneError:
+        log.info("tool_client_gone", tool=tool, trace_id=trace_id_of(request))
+        return Response(status_code=499)
     except VangoghError as e:
-        log.warning(
-            "tool_err",
-            tool=tool,
-            code=e.code,
-            msg=e.message,
-            trace_id=trace_id_of(request),
-        )
         return error_response(request, e)
-    except Exception as e:  # noqa: BLE001
-        # 真实错误细节只进日志（含 stack trace），响应保持稳定的兜底文案，避免把
-        # SQL 片段 / 异常类名 / 内部表名等泄漏给调用方。
-        log.exception(
-            "tool_exc",
-            tool=tool,
-            err=str(e),
-            trace_id=trace_id_of(request),
-        )
-        return error_response(request, InternalError())
 
 
 @app.exception_handler(TokenInvalid)

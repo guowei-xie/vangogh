@@ -180,14 +180,26 @@ class TemplatePlan:
 # ---------------------------------------------------------------------------
 
 
-def _escape_quotes(text: str) -> str:
+def _escape_quotes(text: str, name: str = "<value>", template_code: str = "") -> str:
     """SQL 字面量内部的转义规则——本模块唯一的转义真相源。
 
-    DuckDB 沿用 Postgres 语义：普通 ``'...'`` 里反斜杠**不是**转义字符
-    （``SELECT 'x\\'`` 的值就是 ``x\\``），所以"把单引号加倍"是完备的闭合防护。
-    唯一例外是 ``E'...'`` / ``U&'...'`` 前缀会让反斜杠恢复转义能力——那条路由
-    ``lint_template`` 的 R5 在模板层面禁掉。
+    渲染结果可能发往两种方言的执行端，二者对反斜杠的语义**相反**：
+
+    * 本地业务库（MySQL，默认 sql_mode）：``'...'`` 里反斜杠是转义符，
+      ``\\' OR 1=1 -- `` 只加倍单引号会渲染成 ``'\\'' OR 1=1 -- '``，引号被提前闭合；
+    * DuckDB 方言的远程源：反斜杠是普通字符，若按 MySQL 规则把它加倍，值就被改写了。
+
+    渲染层不知道模板最终落在哪个源上，所以**拒绝含反斜杠的字符串参数**——业务参数
+    （渠道名、日期、编码）里没有反斜杠的正当用途。剩下的单引号加倍在两种方言下都是
+    完备的闭合防护。``E'...'`` / ``U&'...'`` / ``_utf8mb4'...'`` / ``X'...'`` 等前缀
+    由 ``lint_template`` 的 R5 在模板层面禁掉。
     """
+    if "\\" in text:
+        raise TemplateParamInvalid(
+            name,
+            "字符串参数不能包含反斜杠（\\）",
+            template_code=template_code or None,
+        )
     return text.replace("'", "''")
 
 
@@ -218,11 +230,8 @@ def sql_literal_body(v: Any) -> str:
     外层引号由模板提供（``'{{ p }}'``）。这不是风格选择：finalize 不作用于模板原文，
     若这里返回带引号的完整字面量，模板已有的引号会造成双重包裹。
 
-    只把 ``'`` 加倍就够了：DuckDB 沿用 Postgres 语义，普通 ``'...'`` 里反斜杠**不是**
-    转义字符（``SELECT 'x\\'`` 的值就是 ``x\\``），所以"引号加倍"是完备的闭合防护。
-    换行、``--``、``/*`` 落在字面量内部均惰性无害。
-    唯一的例外是 ``E'...'`` / ``U&'...'`` 前缀会让反斜杠恢复转义能力——那条路由
-    ``lint_template`` 的 R5 在模板层面禁掉，不在这里处理。
+    转义规则见 :func:`_escape_quotes`（拒绝反斜杠 + 单引号加倍）。
+    换行、``--``、``/*``、``#`` 落在字面量内部均惰性无害。
     """
     if isinstance(v, bool):
         # 先于 int 判断：bool 落到值位置几乎总是模板写错了（SQL 里该用 TRUE/FALSE
@@ -678,9 +687,7 @@ def resolve_params(
         elif "default" in spec:
             value = spec["default"]
         elif required:
-            raise TemplateParamInvalid(
-                name, "必填参数缺失", template_code=template_code
-            )
+            raise _missing_param(name, spec, template_code)
         elif ptype == "array":
             # 数组缺省给空列表：{% if lst %} 判假、{% for %} 空转，语义自然
             value = []
@@ -717,6 +724,12 @@ def resolve_params(
                     template_code=template_code,
                 )
 
+        # 2.5) 值位置的可选值：声明了 enum 就必须落在里面。不校验的话，传错的值（如把
+        # operations 写成 ops）会原样进 SQL，命中模板里的 else 分支，静默按另一个口径出数。
+        # 标识符位置的 enum 在第 4 步按白名单校验（还要扣禁列），这里不重复。
+        if name not in plan.identifier_params:
+            _check_enum(name, value, spec, template_code)
+
         # 3) 无引号数值：包成子类，finalize 据此补分隔
         if name in plan.bare_numeric_params:
             value = _BareFloat(value) if isinstance(value, float) else _BareInt(value)
@@ -733,6 +746,24 @@ def resolve_params(
         ctx[name] = value
 
     return ctx
+
+
+def _check_enum(name: str, value: Any, spec: dict[str, Any], template_code: str) -> None:
+    """参数声明了 enum 时，取值（数组则逐个元素）必须在可选值内。按字符串比较，与录入校验一致。"""
+    enum = spec.get("enum")
+    if not isinstance(enum, list) or not enum:
+        return
+    allowed = [str(x) for x in enum]
+    for cand in value if isinstance(value, list) else [value]:
+        if isinstance(cand, _Omitted):
+            continue
+        if str(cand) not in allowed:
+            raise TemplateParamInvalid(
+                name,
+                f"取值 {cand!r} 不在可选值内",
+                allowed=allowed,
+                template_code=template_code,
+            )
 
 
 def _check_type(
@@ -824,6 +855,9 @@ def _render_legacy(
     declared = plan.declared
     if strict:
         _reject_unknown_params(params, declared, template_code)
+    for key, value in params.items():
+        if key in declared:
+            _check_enum(key, value, declared[key], template_code)
 
     def _sub(m: re.Match[str]) -> str:
         key = m.group(1)
@@ -833,17 +867,23 @@ def _render_legacy(
                 # 负数加括号：x -:n 遇 n=-5 否则会拼成 x --5，后半行变注释
                 text = _numeric_literal(value, key, template_code)
                 return f"({text})" if text.startswith("-") else text
-            return "'" + str(value).replace("'", "''") + "'"
+            return "'" + _escape_quotes(str(value), key, template_code) + "'"
         if key in declared:
-            raise TemplateParamInvalid(
-                key,
-                "模板声明了该参数但调用未提供；未替换的 :占位符会原样残留导致 SQL 解析失败",
-                template_code=template_code,
-            )
+            raise _missing_param(key, declared[key], template_code)
         # 未声明也未提供：可能是 ::CAST 之外的巧合文本，保持旧行为原样返回
         return m.group(0)
 
     return _COLON_PARAM_RE.sub(_sub, tpl_sql)
+
+
+def _missing_param(name: str, spec: dict[str, Any], template_code: str) -> TemplateParamInvalid:
+    """缺必填参数：直接告诉模型该补什么（类型、含义、可选值），不讲渲染实现细节。"""
+    reason = f"缺少必填参数（{spec.get('type') or 'string'}）"
+    if spec.get("description"):
+        reason += f"：{spec['description']}"
+    if spec.get("enum"):
+        reason += "；可选值：" + "、".join(str(v) for v in list(spec["enum"])[:20])
+    return TemplateParamInvalid(name, reason, template_code=template_code)
 
 
 # 模板分析 + 编译的缓存。输入是 (正文, params_schema)，两者在模板版本内不可变，

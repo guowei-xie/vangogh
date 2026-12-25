@@ -1,6 +1,6 @@
 """服务端拼装 role_pack JSON。
 
-返回策略（PRD §3 重定义）：
+返回策略（ 重定义）：
 1. 如果该 token 在该 role_pack 下有 pinned_version，则返回 pinned 版本 manifest；
 2. 否则返回 role.current_version 对应的 manifest（即"发布中"版本）。
 
@@ -38,11 +38,7 @@ async def fetch_manifest_for(
         )
     ).scalar_one_or_none()
 
-    candidates: list[str] = []
-    if pinned:
-        candidates.append(pinned)
-    if role.current_version and role.current_version not in candidates:
-        candidates.append(role.current_version)
+    candidates = version_candidates(pinned, role.current_version)
     if not candidates:
         raise VangoghError("ROLE_NO_VERSION", f"角色 {role.code} 无发布版本", 404)
 
@@ -68,9 +64,29 @@ async def fetch_manifest_for(
     return manifest, row.version, row.checksum
 
 
+def version_candidates(pinned: str | None, current: str | None) -> list[str]:
+    """一个 token 在某角色下的版本解析顺序：固定版本优先，其次发布中版本。
+
+    get_role_pack（下载）与 list_role_packs（问版本）共用这一份规则——两边口径不一致时，
+    固定了版本的用户每个会话都会被判成「有更新」，重新下载并被提示重启。
+    """
+    out: list[str] = []
+    if pinned:
+        out.append(pinned)
+    if current and current not in out:
+        out.append(current)
+    return out
+
+
 async def list_user_role_packs(
-    session: AsyncSession, role_pack_ids: frozenset[int]
+    session: AsyncSession, role_pack_ids: frozenset[int], token_id: int | None = None
 ) -> list[dict[str, str]]:
+    """列出 token 可用的角色；current_version 是该 token **实际会拿到的**版本。
+
+    与 fetch_manifest_for 同一解析规则：固定版本（且版本行存在）优先，否则发布中版本。
+    一个可用版本都没有的角色（从未发布、或版本行缺失）不列出：列出来客户端也下载不到，
+    只会让整批角色同步失败。
+    """
     if not role_pack_ids:
         return []
     rows = (
@@ -80,12 +96,48 @@ async def list_user_role_packs(
             .where(RolePack.status == "active")
         )
     ).scalars().all()
-    return [
-        {
+    if not rows:
+        return []
+    ids = [r.id for r in rows]
+    pins: dict[int, str] = {}
+    if token_id is not None:
+        pins = {
+            rp_id: ver
+            for rp_id, ver in (
+                await session.execute(
+                    select(TokenRolePack.role_pack_id, TokenRolePack.pinned_version)
+                    .where(TokenRolePack.token_id == token_id)
+                    .where(TokenRolePack.role_pack_id.in_(ids))
+                )
+            ).all()
+            if ver
+        }
+    cands = {r.id: version_candidates(pins.get(r.id), r.current_version) for r in rows}
+    wanted = {v for vs in cands.values() for v in vs}
+    existing: set[tuple[int, str]] = set()
+    if wanted:
+        existing = {
+            (rp_id, ver)
+            for rp_id, ver in (
+                await session.execute(
+                    select(RolePackVersion.role_pack_id, RolePackVersion.version)
+                    .where(RolePackVersion.role_pack_id.in_(ids))
+                    .where(RolePackVersion.version.in_(wanted))
+                )
+            ).all()
+        }
+    out: list[dict[str, str]] = []
+    for r in rows:
+        effective = next(
+            (v for v in cands[r.id] if (r.id, v) in existing),
+            None,
+        )
+        if effective is None:
+            continue
+        out.append({
             "code": r.code,
             "name": r.name,
             "description": r.description or "",
-            "current_version": r.current_version or "",
-        }
-        for r in rows
-    ]
+            "current_version": effective,
+        })
+    return out

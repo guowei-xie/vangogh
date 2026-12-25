@@ -1,9 +1,52 @@
-"""PRD §9.2 错误码统一定义。"""
+""" 错误码统一定义。"""
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
 from typing import Any
+
+# 错误该由谁处理（写进返回的 error.fix_by，握手说明里教模型按它行事）：
+# - model：SQL 或参数有问题，模型按 message / hint 改了就能好
+# - user：token 或角色授权问题，要用户本人处理，模型不该换角色绕过
+# - ops：数据源、表配置、平台故障，模型改不了，应如实告诉用户
+# 以前一个错误码同时装两类情况（例如 FORBIDDEN_STMT 既有「SQL 用了双引号」也有
+# 「运营没登记列清单」），模型只能一律放弃或一律重试；现在拆开并逐码标注。
+# 不在表里的码（后台接口自己的错误）不带 fix_by。
+FIX_BY: dict[str, str] = {
+    **dict.fromkeys(
+        (
+            "BAD_REQUEST", "TOOL_NOT_FOUND", "SQL_PARSE_FAILED", "FORBIDDEN_STMT",
+            "FORBIDDEN_FUNC", "FORBIDDEN_TABLE", "FORBIDDEN_COLUMN", "TABLE_NOT_FOUND",
+            "COLUMN_NOT_FOUND",
+            "CROSS_SOURCE_JOIN", "BACKEND_SQL_ERROR", "QUERY_TIMEOUT", "RATE_LIMITED",
+            "RESULT_TOO_LARGE", "REMOTE_QUERY_REJECTED", "TEMPLATE_NOT_FOUND",
+            "TEMPLATE_NOT_IN_ROLE", "TEMPLATE_PARAM_INVALID", "TEMPLATE_RENDER_FAILED",
+            "PREF_CONFLICT", "PREF_TOO_LARGE",
+        ),
+        "model",
+    ),
+    **dict.fromkeys(("TOKEN_INVALID", "ROLE_NOT_GRANTED"), "user"),
+    **dict.fromkeys(
+        (
+            "ROLE_CONFIG_INCOMPLETE", "TABLE_ARCHIVED", "BUSINESS_DB_UNAVAILABLE",
+            "BACKEND_TABLE_MISSING", "BACKEND_COLUMN_MISSING", "DATA_SOURCE_UNAVAILABLE",
+            "DATA_SOURCE_AUTH_FAILED", "DATA_NOT_READY", "PLATFORM_DB_ERROR",
+            "PLATFORM_CONFIG_ERROR", "INTERNAL_ERROR", "TEMPLATE_UNSAFE",
+            "TEMPLATE_SCHEMA_REQUIRED", "TEMPLATE_ENGINE_DISABLED",
+            "TEMPLATE_IDENTIFIER_WHITELIST_UNAVAILABLE", "ROLE_NO_VERSION",
+            "SYSTEM_AGENT_NOT_FOUND",
+        ),
+        "ops",
+    ),
+}
+
+
+def fix_by_of(code: str) -> str | None:
+    if code in FIX_BY:
+        return FIX_BY[code]
+    if code.startswith("FEEDBACK_"):
+        return "model"  # 反馈候选格式问题，按提示补齐字段即可
+    return None
 
 
 @dataclass
@@ -24,6 +67,9 @@ class VangoghError(Exception):
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"code": self.code, "message": self.message}
+        fix_by = fix_by_of(self.code)
+        if fix_by:
+            out["fix_by"] = fix_by
         details: dict[str, Any] = dict(self.details) if self.details else {}
         if self.stage:
             details.setdefault("stage", self.stage)
@@ -42,22 +88,54 @@ class TokenInvalid(VangoghError):
 
 
 class RoleNotGranted(VangoghError):
-    def __init__(self, role_code: str) -> None:
-        super().__init__(
-            "ROLE_NOT_GRANTED",
-            f"role_code={role_code} 未授权给当前 token",
-            403,
-            {"role_code": role_code},
-        )
+    def __init__(self, role_code: str, available: list[str] | None = None) -> None:
+        details: dict[str, Any] = {"role_code": role_code}
+        msg = f"role_code={role_code} 不是当前 token 可用的角色"
+        if available is not None:
+            details["available_roles"] = available
+            msg += "。可用角色：" + ("、".join(available) if available else "无（请联系运营开通）")
+        super().__init__("ROLE_NOT_GRANTED", msg, 403, details)
+
+
+#: 报错里附带的可选项清单上限（可见表、可用模板）：够模型挑，不把几百项抖进上下文
+_ERR_LIST_MAX = 50
+
+
+def _bounded(items: list[str]) -> tuple[list[str], bool]:
+    items = sorted(items)
+    return items[:_ERR_LIST_MAX], len(items) > _ERR_LIST_MAX
 
 
 class ForbiddenTable(VangoghError):
-    def __init__(self, table: str, role_code: str) -> None:
+    """表不在角色白名单。表名写错 / 表不存在也落这里（ACL 检查在前），所以仍由模型处理：
+    先对照可见表改表名；确实需要这张表时交给用户去找运营授权，不能换角色绕过。"""
+
+    def __init__(self, table: str, role_code: str, visible: list[str] | None = None) -> None:
+        details: dict[str, Any] = {"table": table, "role_code": role_code}
+        msg = (
+            f"表 {table} 不在角色 {role_code} 的可查范围。先用 list_tables 核对表名是否写错；"
+            "确实需要这张表时请告诉用户找运营授权，不要换角色绕过"
+        )
+        if visible is not None:
+            shown, more = _bounded(visible)
+            details["visible_tables"] = shown
+            if more:
+                details["visible_tables_total"] = len(visible)
+            msg += "。可查的表：" + ("、".join(shown) if shown else "无") + ("等" if more else "")
+        super().__init__("FORBIDDEN_TABLE", msg, 403, details)
+
+
+class TemplateNotInRole(VangoghError):
+    def __init__(self, template_id: str, role_code: str, available: dict[str, str]) -> None:
+        """``available``：模板编号 → 中文名。"""
+        shown, more = _bounded(list(available))
+        items = [{"id": i, "name": available[i]} for i in shown]
+        msg = f"模板 {template_id} 不是角色 {role_code} 的模板。可用模板：" + (
+            "、".join(f"{i}（{available[i]}）" if available[i] else i for i in shown) if shown else "无"
+        ) + ("等" if more else "")
         super().__init__(
-            "FORBIDDEN_TABLE",
-            f"表 {table} 不在 {role_code} 可见范围",
-            403,
-            {"table": table, "role_code": role_code},
+            "TEMPLATE_NOT_IN_ROLE", msg, 403,
+            {"template_id": template_id, "role_code": role_code, "available_templates": items},
         )
 
 
@@ -71,14 +149,73 @@ class ForbiddenColumn(VangoghError):
         )
 
 
+_RE_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_RE_CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def clean_engine_text(text: str, limit: int = 200) -> str:
+    """去掉终端控制符（sqlglot 用 ANSI 下划线高亮出错位置）和多余空白，截断到 limit。"""
+    text = _RE_CTRL.sub(" ", _RE_ANSI.sub("", text or ""))
+    return " ".join(text.split())[:limit]
+
+
 class SqlParseFailed(VangoghError):
-    def __init__(self, detail: str) -> None:
-        super().__init__("SQL_PARSE_FAILED", f"SQL 解析失败: {detail}", 400)
+    """SQL 写得不合语法。只带出错位置和一小段出错片段，不回显整段 SQL 和终端控制符。"""
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        line: int | None = None,
+        col: int | None = None,
+        snippet: str | None = None,
+    ) -> None:
+        reason = clean_engine_text((detail or "").splitlines()[0] if detail else "", 160)
+        details: dict[str, Any] = {}
+        where = ""
+        if line is not None and col is not None:
+            details.update(line=line, col=col)
+            where = f"（第 {line} 行第 {col} 列附近）"
+        if snippet:
+            details["snippet"] = clean_engine_text(snippet, 40)
+            where += f"：…{details['snippet']}…"
+        super().__init__(
+            "SQL_PARSE_FAILED", f"SQL 语法有误{where}。{reason}".rstrip("。"), 400, details or None
+        )
 
 
 class ForbiddenStmt(VangoghError):
+    """SQL 用了不允许的写法（模型改写即可）。配置问题请用 RoleConfigIncomplete。"""
+
     def __init__(self, detail: str) -> None:
         super().__init__("FORBIDDEN_STMT", detail, 403)
+
+
+class RoleConfigIncomplete(VangoghError):
+    """角色包或表元数据配置不完整，网关无法安全执行；要运营修配置，模型改 SQL 没用。"""
+
+    def __init__(self, detail: str, *, table: str | None = None) -> None:
+        details: dict[str, Any] = {"hint": "这是平台配置问题，请告诉用户联系运营处理，不要换写法重试"}
+        if table:
+            details["table"] = table
+        super().__init__("ROLE_CONFIG_INCOMPLETE", detail, 403, details)
+
+
+class PlatformConfigError(VangoghError):
+    """网关自身配置错误（如数据源方言写错）。"""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__("PLATFORM_CONFIG_ERROR", f"平台配置错误：{detail}", 500)
+
+
+class ResultTooLarge(VangoghError):
+    """返回结果超过网关能接收的大小；收窄查询范围或先聚合即可。"""
+
+    def __init__(self, limit_desc: str, *, source_code: str | None = None) -> None:
+        details: dict[str, Any] = {"hint": "加过滤条件、减少列，或先聚合再取数"}
+        if source_code:
+            details["source_code"] = source_code
+        super().__init__("RESULT_TOO_LARGE", f"查询结果超过 {limit_desc} 上限", 413, details)
 
 
 class ForbiddenFunc(VangoghError):
@@ -146,7 +283,7 @@ class QueryTimeout(VangoghError):
             "业务库查询超时",
             504,
             {
-                "hint": "大表/全表扫描；检查 SQL 选择性或调高 business_duckdb.query_timeout_ms",
+                "hint": "大表/全表扫描；收窄过滤条件（先按 dt/日期过滤）或调高业务库的 query_timeout_ms",
             },
         )
 
@@ -282,18 +419,14 @@ class BusinessDbUnavailable(VangoghError):
             detail,
             503,
             {
-                "hint": "业务库不可达（连接被拒/IO 失败）；确认 .duckdb 文件挂载与权限，"
-                "或重启 gateway 后重试",
-                "fix_command": "/vangogh:doctor",
+                "hint": "业务库暂时连不上，属于平台问题；稍后重试，持续出现请联系运营",
             },
         )
 
 
-# hint / fix_command 写进 details 是给"调用方一眼能用"的处置建议：
-# - hint 是中文一句话，模型可以直接转给用户、doctor 可以直接打印
-# - fix_command 是可执行 slash command，doctor / IDE 可以做成一键按钮
-# 三个 backend_* 错误都共享相似的诊断动线：先 /vangogh:doctor 看哪些表挂了，
-# 再 /vangogh:collect 报 infra_bug 让运营人跟进数据源同步。
+# hint 写进 details 是给调用方一眼能用的处置建议：中文一句话，模型可以直接转给用户，
+# 客户端自检可以直接打印。hint 里不写具体客户端命令：两套客户端（Claude Code、Codex）
+# 的命令名不同，写死一种另一种就照抄出错。
 
 
 class BackendTableMissing(VangoghError):
@@ -306,9 +439,27 @@ class BackendTableMissing(VangoghError):
             404,
             {
                 "table": table,
-                "hint": "元数据已登记但底层不存在 → 数据源迁移/表名变更/未挂载；"
-                "先跑 /vangogh:doctor 看是哪一类，再 /vangogh:collect 上报 infra_bug",
-                "fix_command": "/vangogh:doctor",
+                "hint": "平台登记了这张表，但数据源里找不到（可能已迁移或改名）；"
+                "告诉用户这张表暂时不可用，并作为平台故障上报",
+            },
+        )
+
+
+class ColumnNotFound(VangoghError):
+    """SQL 里写了一个平台没登记的列名：多半是列名写错或凭语义拼造，改 SQL 就能好。
+
+    区别于 BACKEND_COLUMN_MISSING（登记过、数据源里却没有，属于平台故障）。
+    """
+
+    def __init__(self, column: str, tables: list[str]) -> None:
+        super().__init__(
+            "COLUMN_NOT_FOUND",
+            f"列 {column} 不存在：{'、'.join(tables)} 的字段里没有它",
+            400,
+            {
+                "column": column,
+                "tables": tables,
+                "hint": "列名写错了或是凭语义拼出来的；先用 describe_table 查看真实列名，再改 SQL 重试",
             },
         )
 
@@ -319,9 +470,8 @@ class BackendColumnMissing(VangoghError):
     def __init__(self, column: str, table: str | None = None) -> None:
         details: dict[str, Any] = {
             "column": column,
-            "hint": "表存在但字段缺失 → 数据源 schema 演进与元数据未同步；"
-            "用 describe_table 核对实际列名后调整 SQL，并 /vangogh:collect 上报 infra_bug",
-            "fix_command": "/vangogh:doctor",
+            "hint": "平台登记了这个列，但数据源里没有（表结构变了还没同步）；"
+            "可先去掉这个列重试，并作为平台故障上报",
         }
         if table:
             details["table"] = table
@@ -333,7 +483,7 @@ class BackendColumnMissing(VangoghError):
         )
 
 
-def _engine_excerpt(engine_message: str | None) -> str:
+def engine_excerpt(engine_message: str | None) -> str:
     """引擎报错首行截 200 字：避免响应体把多余 schema 抖出去，也便于客户端日志对齐。"""
     lines = (engine_message or "").strip().splitlines()
     return lines[0][:200] if lines else ""
@@ -348,8 +498,8 @@ class BackendSqlError(VangoghError):
             "底层数据源拒绝执行 SQL",
             400,
             {
-                "engine_message_excerpt": _engine_excerpt(engine_message),
-                "hint": "底层引擎拒绝执行（语法/类型/方言不兼容）；"
+                "engine_message_excerpt": engine_excerpt(engine_message),
+                "hint": "底层引擎拒绝执行（语法/类型/方言不兼容，本地业务库用哪种方言见服务说明）；"
                 "对照 engine_message_excerpt 调整 SQL，必要时换用角色包内已登记的 sql_template",
             },
         )
@@ -416,7 +566,7 @@ class DataNotReady(VangoghError):
             503,
             {
                 "source_code": source_code,
-                "remote_message": _engine_excerpt(remote_message),
+                "remote_message": engine_excerpt(remote_message),
                 "hint": "远端底表还没有完成首次构建；稍后重试或联系远端运维",
             },
         )
@@ -436,7 +586,7 @@ class RemoteQueryRejected(VangoghError):
         details: dict[str, Any] = {
             "source_code": source_code,
             "remote_code": remote_code,
-            "remote_message": _engine_excerpt(remote_message),
+            "remote_message": engine_excerpt(remote_message),
             "hint": "远端的表/列白名单可能比本地元数据更窄；用 describe_table 核对后收窄 SQL，"
             "持续出现请联系管理员对齐两侧 ACL",
         }
@@ -452,7 +602,7 @@ class RemoteQueryRejected(VangoghError):
 
 
 class CrossSourceJoin(VangoghError):
-    """一条 SQL 同时引用了不同数据源的表（本地 DuckDB 与远程、或两个远程）。"""
+    """一条 SQL 同时引用了不同数据源的表（本地业务库与远程、或两个远程）。"""
 
     def __init__(self, sources_tables: dict[str, list[str]]) -> None:
         super().__init__(
@@ -475,17 +625,16 @@ _RE_PLATFORM_UNKNOWN_COLUMN = re.compile(r"Unknown column '([^']+)'")
 class PlatformDbError(VangoghError):
     """gateway 平台库（MySQL: role_pack / table_acl / audit_log / tables_meta 等）查询失败。
 
-    区别于 BackendSqlError：后者是业务 DuckDB 执行 SQL 失败；本类对应 SQLAlchemy
+    区别于 BackendSqlError：后者是业务库执行 SQL 失败；本类对应 SQLAlchemy
     在平台库读写时抛 DBAPIError——典型场景是 schema 漂移、连接被拒、超时。
     """
 
     def __init__(self, engine_message: str) -> None:
         msg = engine_message or ""
         details: dict[str, Any] = {
-            "engine_message_excerpt": _engine_excerpt(msg),
-            "hint": "平台库返回异常，常见原因：schema 漂移、连接被拒、超时；"
-            "运维侧检查 gateway 进程版本 vs alembic head 是否一致",
-            "fix_command": "/vangogh:doctor",
+            "engine_message_excerpt": engine_excerpt(msg),
+            "hint": "平台库返回异常（常见原因：版本与库结构不一致、连接被拒、超时），"
+            "属于平台问题；运维检查 gateway 版本与 alembic head 是否一致",
         }
         m = _RE_PLATFORM_UNKNOWN_COLUMN.search(msg)
         if m:
@@ -521,6 +670,9 @@ _SCOPE_DENIED_HINTS = {
     "participate": "目标不在绑定角色包的维护范围内，无法参与提案；请移交对应角色运营或全量视角运营",
     "land": "目标同时影响其他角色包，apply / 直接写入需由全量视角运营（超管或未绑定角色包的运营）执行",
     "global_asset": "全局资产（system_agent / 平台全局系统提示词）仅全量视角运营可操作",
+    "not_owner": "该提案尚无角色归属，且不是由你创建、也不来自本角色的素材；请移交提案创建人或全量视角运营处理",
+    "role_pack_action": "角色运营在本角色包上只能组装版本、保存草稿、设为发布中；其余动作需由全量视角运营执行",
+    "acl_expand": "新版本的表范围超出本角色当前已发布版本（新增了表、放开了禁查列或改了行过滤）；扩大取数范围的版本需由全量视角运营 apply 并发布",
 }
 
 
@@ -534,6 +686,7 @@ class ScopeDenied(VangoghError):
         target_code: str,
         affected_role_packs: list[dict[str, Any]],
         reason: str,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             "SCOPE_DENIED",
@@ -548,5 +701,6 @@ class ScopeDenied(VangoghError):
                 ],
                 "reason": reason,
                 "hint": _SCOPE_DENIED_HINTS.get(reason, _SCOPE_DENIED_HINTS["land"]),
+                **(extra or {}),
             },
         )

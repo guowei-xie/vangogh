@@ -222,6 +222,12 @@ def validate_params_schema(payload: dict[str, Any]) -> None:
             not isinstance(enum, list) or not all(isinstance(x, str) for x in enum)
         ):
             raise _schema_entry_error(where, idx, name, ".enum 应为字符串数组")
+        default = entry.get("default")
+        if enum and default is not None:
+            # 默认值不在可选值里：调用方不传这个参数时就会被运行时的可选值校验拒掉
+            outside = [d for d in (default if isinstance(default, list) else [default]) if str(d) not in enum]
+            if outside:
+                raise _schema_entry_error(where, idx, name, f".default={outside[0]!r} 不在 .enum 可选值内")
         for int_key in ("min_items", "max_items"):
             if int_key in entry and (
                 not isinstance(entry[int_key], int) or isinstance(entry[int_key], bool)

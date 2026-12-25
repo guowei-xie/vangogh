@@ -1,7 +1,7 @@
 """远程 SQL-over-HTTP 数据源执行器。
 
 与 common/lark_client.py 同风格：httpx 手写、每次请求独立 AsyncClient、超时从
-配置取、上游错误统一翻译成可枚举 VangoghError（对照 business_db._translate_duckdb_error
+配置取、上游错误统一翻译成可枚举 VangoghError（对照 business_mysql.translate_mysql_error
 的模式，绝不让远端异常兜成 INTERNAL_ERROR）。
 
 远端契约（见 docs/remote-source-protocol.md）：
@@ -31,10 +31,11 @@ from vangogh.common.errors import (
     DataNotReady,
     DataSourceAuthFailed,
     DataSourceUnavailable,
-    VangoghError,
     QueryTimeout,
     RateLimited,
     RemoteQueryRejected,
+    ResultTooLarge,
+    VangoghError,
 )
 
 # 远端稳定错误码 → 本地错误类的分组。不在任何组里的未知码走 DataSourceUnavailable
@@ -130,7 +131,7 @@ def _translate_remote_error(
     body: dict[str, Any] | None,
     retry_after: str | None = None,
 ) -> VangoghError:
-    """远端 HTTP 错误 → 可枚举 VangoghError（映射表见模块 docstring 与 PRD §9.2）。
+    """远端 HTTP 错误 → 可枚举 VangoghError（映射表见模块 docstring 与）。
 
     wire → error 的翻译只有这一个入口（含 Retry-After 头），出口统一带
     data_source_key（DataSource* 系错误类在 __init__ 里自带，其余在此补）。
@@ -190,18 +191,12 @@ async def _request(
             ) as resp:
                 declared = resp.headers.get("content-length")
                 if declared and int(declared) > max_bytes:
-                    raise DataSourceUnavailable(
-                        source_code,
-                        f"响应体超过 {cfg.max_response_mb}MB 上限，请收窄查询范围",
-                    )
+                    raise ResultTooLarge(f"{cfg.max_response_mb}MB", source_code=source_code)
                 buf = bytearray()
                 async for chunk in resp.aiter_bytes():
                     buf.extend(chunk)
                     if len(buf) > max_bytes:
-                        raise DataSourceUnavailable(
-                            source_code,
-                            f"响应体超过 {cfg.max_response_mb}MB 上限，请收窄查询范围",
-                        )
+                        raise ResultTooLarge(f"{cfg.max_response_mb}MB", source_code=source_code)
                 status = resp.status_code
                 retry_after = resp.headers.get("Retry-After")
     except VangoghError:

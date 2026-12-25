@@ -1,4 +1,4 @@
-"""SQLAlchemy ORM 映射，对应 PRD §8 DDL。"""
+"""SQLAlchemy ORM 映射，对应 DDL。"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -225,7 +225,7 @@ class TablesMeta(Base):
     )
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # NULL = 本地 DuckDB；非空 = config.ini [data_source.<code>] 段的 code（弱引用，
+    # NULL = 本地业务库；非空 = config.ini [data_source.<code>] 段的 code（弱引用，
     # config 才是数据源真源）。网关执行时按本列路由到本地或远程 HTTP 数据源。
     source_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # False = 已下线：后台默认不展示、网关不列出且拒绝查询。下线不删行。

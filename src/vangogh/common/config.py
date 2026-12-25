@@ -1,4 +1,4 @@
-"""统一配置加载。PRD §5.3.2 + §15.1。
+"""统一配置加载。
 
 配置格式：INI（configparser）。通过环境变量 ``VANGOGH_CONFIG`` 指向 ``config.ini``。
 模板见 ``deploy/config/config.ini.example`` 与 ``deploy/config/config.dev.ini``。
@@ -10,9 +10,10 @@ import os
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, Field, field_validator
+from sqlglot.dialects.dialect import Dialect
 
 
 def _csv_to_list(v: Any) -> Any:
@@ -31,25 +32,73 @@ class ServerCfg(BaseModel):
     port: int = 8089
     static_dir: str = "static"
     gateway_url: str | None = None
+    # MCP 路由（/mcp/v1）允许的浏览器来源，逗号分隔，如 https://a.example.com。
+    # 没带 Origin 的请求（命令行客户端）不受影响；带了但不在名单内的回 403。
+    allowed_origins: CsvList = Field(default_factory=list)
 
 
-class BusinessDuckdbCfg(BaseModel):
+class BusinessDbCfg(BaseModel):
+    """本地业务库用哪种引擎。对应的连接参数写在 ``[business_duckdb]`` / ``[business_mysql]``。"""
+
+    engine: Literal["duckdb", "mysql"] = "duckdb"
+
+
+class BusinessLimitsCfg(BaseModel):
+    """两种引擎共用的超时与结果上限；写在所选引擎自己的配置段里。"""
+
+    query_timeout_ms: int = 30000
+    row_limit: int = 10000
+    default_limit: int = 1000
+    # MCP 模型通道（JSON-RPC）专用的结果上限。脚本通道（REST /mcp/v1/<tool>）、对外取数
+    # 接口与后台试跑仍用上面两项——那边的调用方是程序，结果不进模型上下文。
+    # 没写 LIMIT 时注入的默认行数；需要更多时模型显式写 LIMIT（仍受 row_limit 封顶）。
+    mcp_default_limit: int = 5000
+    # 一次结果序列化后的总大小上限（字节），超出按整行截断并在响应里标明
+    mcp_max_result_bytes: int = 1048576
+    # 单个单元格的最大字符数，超出截断（长文本列一格就能占满上下文）
+    mcp_max_cell_chars: int = 2000
+
+
+class BusinessDuckdbCfg(BusinessLimitsCfg):
     """业务侧只读数据源：本地 DuckDB 单文件库。
 
-    部署机直接挂载 `.duckdb` 文件；gateway 进程以只读方式打开，无需账号密码。
-    ``database`` 必须由 ``config.ini`` 配置，留空意味着启动时业务查询会立刻报
-    ``BUSINESS_DB_UNAVAILABLE``——这是显式约束，避免把开发机绝对路径写死到源码。
-    保留 ``allowed_schemas`` 做反射范围裁剪（DuckDB 默认 schema 为 ``main``）。
+    部署机直接挂载 ``.duckdb`` 文件；gateway 进程以只读方式打开，无需账号密码。
+    ``database`` 留空意味着业务查询会立刻报 ``BUSINESS_DB_UNAVAILABLE``：显式约束，
+    不把任何环境的路径写死到源码。``allowed_schemas`` 用于裁剪反射范围。
     """
 
     database: str = ""
     allowed_schemas: CsvList = Field(default_factory=lambda: ["main"])
-    query_timeout_ms: int = 30000
-    row_limit: int = 10000
-    default_limit: int = 1000
     # 单个 DuckDB 实例的内存上限（如 "8GB"）/ 查询线程数；留空沿用 DuckDB 默认。说明见 config.ini.example
     memory_limit: str = ""
     threads: int | None = None
+
+
+class BusinessMysqlCfg(BusinessLimitsCfg):
+    """业务侧只读数据源：MySQL 8.0 及协议兼容的数据库。
+
+    网关只应配置**只读账号**——账号权限是第一道写保护，连接级
+    ``transaction_read_only=1`` 是第二道，sql_guard 黑名单是第三道。
+    ``host`` 留空意味着业务查询会立刻报 ``BUSINESS_DB_UNAVAILABLE``。
+    ``query_timeout_ms`` 会设为会话级 ``max_execution_time``，同时是网关等待上限的基准。
+
+    口令与 ``[data_source.*]`` 同范式（password / password_file 二选一），
+    ``password_file`` 已配置而文件不存在时**直接报错**，不静默回落 ``password``。
+    """
+
+    host: str = ""
+    port: int = 3306
+    database: str = ""
+    user: str = ""
+    password: str = ""
+    password_file: str | None = None
+    pool_max: int = 10
+    connect_timeout_sec: float = 10.0
+
+    def resolve_password(self) -> str:
+        if self.password_file:
+            return _read_key_file(self.password_file)
+        return self.password
 
 
 class TemplateRenderCfg(BaseModel):
@@ -94,8 +143,17 @@ class PlatformMysqlCfg(BaseModel):
 
 
 class RateLimitCfg(BaseModel):
+    """MCP 通道按 token 限流。只数工具调用：握手、取清单、心跳、通知不计。
+
+    取数类工具（真正压后端库的）走令牌桶：平均每秒 per_second 次，允许一次突发 burst 次，
+    另有每分钟 per_minute 的总上限。其余工具（角色清单、可达性探测、同步类）只受
+    meta_per_minute 的宽松上限约束，客户端启动时的并发探测不会把自己限住。
+    """
+
     per_second: int = 5
-    per_minute: int = 50
+    burst: int = 10
+    per_minute: int = 60
+    meta_per_minute: int = 300
 
 
 class LoggingCfg(BaseModel):
@@ -158,13 +216,14 @@ class LarkCfg(BaseModel):
 
 
 class LarkNotifyCfg(BaseModel):
-    """新反馈飞书卡片推送（复用 [lark] 的 app_id/app_secret 凭据）。
+    """新反馈飞书通知卡片推送（复用 [lark] 的 app_id/app_secret 凭据）。
 
-    enabled=False（默认）时 gateway 不推送、admin 不起长连接消费线程。
+    卡片只做通知 + 跳转后台处理入口，不承载审批交互。
+    enabled=False（默认）时 gateway 不推送、admin 不做卡片状态同步。
     enabled=True 但 [lark] 凭据缺失时同样按未启用处理（warn 一次，不 crash）——
     推送是旁路能力，不应影响主链路启动。
     fallback_open_ids：角色包未绑定运营（或绑定账号已禁用 / 无 open_id）时的兜底接收人。
-    admin_base_url 用于卡片「后台查看详情」链接前缀（不带尾斜杠），如 https://vangogh-admin.example.com。
+    admin_base_url 用于卡片「去后台处理 / 后台查看详情」链接前缀（不带尾斜杠），如 https://vangogh-admin.example.com。
     """
 
     enabled: bool = False
@@ -189,6 +248,10 @@ _DATA_SOURCE_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 # INI section 前缀：一个远程数据源一段，如 [data_source.example]。
 _DATA_SOURCE_SECTION_PREFIX = "data_source."
+
+
+REMOTE_DEFAULT_DIALECT = "duckdb"
+"""远程数据源未配置 ``dialect`` 时的缺省 sqlglot 方言。"""
 
 
 class DataSourceCfg(BaseModel):
@@ -217,6 +280,18 @@ class DataSourceCfg(BaseModel):
     # admin 进程按此周期把已登记表的结构从远端重同步进 tables_meta（分钟，0=关闭）。
     # 远端动态列（如远端新增类别 c_N）与列口径变更靠它落地，不再依赖人工点同步。
     auto_sync_interval_min: int = Field(default=60, ge=0)
+    # 远端接受的 SQL 方言（sqlglot 方言名）。sql_guard 必须用与执行端**同一种**方言
+    # 解析与生成 SQL，否则字符串/注释的词法分歧可以绕过表 ACL。
+    dialect: str = REMOTE_DEFAULT_DIALECT
+
+    @field_validator("dialect")
+    @classmethod
+    def _known_dialect(cls, v: str) -> str:
+        try:
+            Dialect.get_or_raise(v)
+        except ValueError as e:
+            raise ValueError(f"未知的 sqlglot 方言: {v!r}") from e
+        return v
 
     def resolve_api_key(self) -> str:
         if self.api_key_file:
@@ -232,7 +307,7 @@ def _read_key_file(path: str) -> str:
     """
     p = Path(path)
     if not p.exists():
-        raise FileNotFoundError(f"data_source api_key_file not found: {path}")
+        raise FileNotFoundError(f"secret file not found: {path}")
     return p.read_text().strip()
 
 
@@ -250,15 +325,38 @@ class AuditCfg(BaseModel):
     构成只有 api.query 与 api.run_template 两根柱子，与客户端侧的全工具口径不
     对等。默认 False：打开会让对外调用量出现一次台阶，需要在灰度时点上说明，
     因此交由部署方显式开启而不是随代码上线。
+
+    log_sql 控制取数类调用是否把**实际执行的 SQL 原文**（截断到 4KB）写进 details.sql，
+    供审计中心下钻「具体查了什么」。默认 False：过滤条件里可能带手机号等敏感值，只存
+    sha256 摘要；需要排查明细的团队自行打开，查看权限与审计中心一致（audit.read）。
     """
 
+    log_sql: bool = False
     log_all_tools: bool = True
     log_external_meta: bool = False
 
 
+class ClientUpdateCfg(BaseModel):
+    """客户端版本落后时，网关在 MCP 工具返回里附带的「有新版本」提示。
+
+    网关拿请求头 ``X-Vangogh-Client`` 里的插件版本和 ``static/download`` 下已发布的版本比，
+    落后就在工具结果前面加一段给模型看的提示（先停下让用户选：现在更新 / 先继续）。
+    提示打扰到用户或文案要改时，把 notice_enabled 置 false 即可停掉，不用发版。
+    notice_channels 是逗号分隔的渠道名（与发布渠道同名），只对列出的渠道提示。
+    """
+
+    notice_enabled: bool = True
+    notice_channels: str = "claude-code,codex"
+
+    def channels(self) -> frozenset[str]:
+        return frozenset(c.strip() for c in self.notice_channels.split(",") if c.strip())
+
+
 class AppConfig(BaseModel):
     server: ServerCfg = Field(default_factory=ServerCfg)
+    business_db: BusinessDbCfg = Field(default_factory=BusinessDbCfg)
     business_duckdb: BusinessDuckdbCfg = Field(default_factory=BusinessDuckdbCfg)
+    business_mysql: BusinessMysqlCfg = Field(default_factory=BusinessMysqlCfg)
     platform_mysql: PlatformMysqlCfg = Field(default_factory=PlatformMysqlCfg)
     rate_limit: RateLimitCfg = Field(default_factory=RateLimitCfg)
     logging: LoggingCfg = Field(default_factory=LoggingCfg)
@@ -268,10 +366,16 @@ class AppConfig(BaseModel):
     lark_notify: LarkNotifyCfg = Field(default_factory=LarkNotifyCfg)
     external_api: ExternalApiCfg = Field(default_factory=ExternalApiCfg)
     audit: AuditCfg = Field(default_factory=AuditCfg)
+    client_update: ClientUpdateCfg = Field(default_factory=ClientUpdateCfg)
     template_render: TemplateRenderCfg = Field(default_factory=TemplateRenderCfg)
     # {code: cfg}，由 get_config() 从 [data_source.<code>] 段收集（INI 无嵌套段，
     # 用段名带点表达多实例）。pydantic 默认丢弃未知 section，必须显式聚合。
     data_sources: dict[str, DataSourceCfg] = Field(default_factory=dict)
+
+    @property
+    def business_limits(self) -> BusinessLimitsCfg:
+        """当前业务库引擎的超时与结果上限。"""
+        return self.business_mysql if self.business_db.engine == "mysql" else self.business_duckdb
 
 
 def _load_ini(path: str | Path) -> dict[str, Any]:
@@ -297,8 +401,22 @@ def get_config() -> AppConfig:
         raw = _load_ini(path)
     elif _DEFAULT_CONFIG_PATH.exists():
         raw = _load_ini(_DEFAULT_CONFIG_PATH)
+    _check_business_engine(raw)
     _collect_data_source_sections(raw)
     return AppConfig.model_validate(raw)
+
+
+def _check_business_engine(raw: dict[str, Any]) -> None:
+    """配了 ``[business_mysql]`` 却没选引擎、又没有 DuckDB 段时启动即报错。
+
+    engine 缺省是 duckdb，不拦的话进程照常起来、MySQL 配置被静默忽略、所有本地查询都 503。
+    """
+    engine = (raw.get("business_db") or {}).get("engine")
+    if not engine and "business_mysql" in raw and "business_duckdb" not in raw:
+        raise ValueError(
+            "config.ini 配了 [business_mysql] 但没有选用它："
+            "请加上 [business_db] 段并写 engine = mysql"
+        )
 
 
 def _collect_data_source_sections(raw: dict[str, Any]) -> None:

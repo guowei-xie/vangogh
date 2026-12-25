@@ -9,6 +9,9 @@ port = 8089
 static_dir = /app/static
 # 客户端安装说明中使用的对外网关基址（可含子路径），打包插件发布包时会写入安装文档
 gateway_url = https://<网关地址>/vangogh
+# MCP 路由（/mcp/v1）允许的浏览器来源（Origin），逗号分隔；默认空。
+# 命令行客户端不带 Origin，不受影响；带了但不在名单内的请求回 403。
+# allowed_origins =
 
 [admin]
 # 管理后台（API + 内嵌 SPA）监听端口；host 复用 [server] host
@@ -38,14 +41,20 @@ session_ttl_days = 15
 super_open_ids =
 
 [lark_notify]
-# 新反馈飞书卡片推送：新反馈落库后按角色包绑定关系向运营推送审批卡片（复用 [lark] 凭据）。
-# 需在飞书开放平台：开通 im:message 权限、事件订阅切「长连接」并添加 card.action.trigger、发布版本。
+# 新反馈飞书通知：新反馈落库后按角色包绑定关系向运营推送通知卡片（复用 [lark] 凭据）。
+# 卡片只展示反馈内容 + 「去后台处理」跳转入口，审批在后台完成；后台处理后卡片自动刷新状态。
+# 需在飞书开放平台：开通 im:message 权限（发送/更新消息）并发布版本；无需事件订阅/卡片回调。
 enabled = false
 # 角色包未绑定运营（或绑定账号已禁用/无 open_id）时的兜底接收人，飞书 open_id 逗号分隔
 fallback_open_ids =
-# 卡片「后台查看详情」链接前缀（不带尾斜杠）；也是打包发布时 <admin_base_url> 的取值来源
+# 卡片「去后台处理」链接前缀（不带尾斜杠）；也是打包发布时 <admin_base_url> 的取值来源
 admin_base_url = https://<网关地址>/vangogh
 send_timeout_sec = 5.0
+
+[business_db]
+# 本地业务库引擎：duckdb（默认，单文件只读挂载）或 mysql。
+# 引擎决定本地表的 SQL 方言；切换前需把 SQL 模板、指标 SQL、行过滤改写成目标方言。
+engine = duckdb
 
 [business_duckdb]
 # 业务侧只读 DuckDB 文件路径（部署机直接挂载）。gateway 进程以 read_only 打开。
@@ -54,11 +63,37 @@ database = /data/vangogh/vangogh.duckdb
 allowed_schemas = main
 query_timeout_ms = 30000
 row_limit = 10000
+# 脚本通道 / 对外取数接口 / 后台试跑：SQL 没写 LIMIT 时注入的默认行数
 default_limit = 1000
+# 只管 MCP 模型通道（JSON-RPC）：默认行数、结果总大小上限（字节）、单元格最大字符数
+mcp_default_limit = 5000
+mcp_max_result_bytes = 1048576
+mcp_max_cell_chars = 2000
 # 单个 DuckDB 实例内存上限 / 查询线程数；留空 = DuckDB 默认（物理内存 80% / CPU 核数）。
 # 库文件被同步替换的瞬间新旧两代实例会短暂并存（最长一个查询超时），内存峰值按 2 倍估算。
 # memory_limit = 8GB
 # threads = 8
+
+[business_mysql]
+# 仅 engine = mysql 时生效。MySQL 8.0 及协议兼容的数据库；只配**只读账号**（仅 SELECT）。
+host = <BUSINESS_MYSQL_HOST>
+port = 3306
+database = <业务库名>
+user = <只读账号>
+# 口令二选一：password_file（推荐，600 权限；配了但文件不存在会直接报错）或 password
+password_file = /opt/vangogh/deploy/config/business_mysql.pwd
+# password =
+# 服务端 max_execution_time（会话级），超时返回 QUERY_TIMEOUT
+query_timeout_ms = 30000
+row_limit = 10000
+# 脚本通道（REST /mcp/v1/<tool>）/ 对外取数接口 / 后台试跑：SQL 没写 LIMIT 时注入的默认行数
+default_limit = 1000
+# 只管 MCP 模型通道（JSON-RPC）：默认行数、结果总大小上限（字节）、单元格最大字符数
+mcp_default_limit = 5000
+mcp_max_result_bytes = 1048576
+mcp_max_cell_chars = 2000
+pool_max = 10
+connect_timeout_sec = 10
 
 [platform_mysql]
 host = <PLATFORM_MYSQL_HOST>
@@ -84,6 +119,9 @@ default_per_second = 5
 default_per_minute = 100
 
 [audit]
+# 是否把取数类调用实际执行的 SQL 原文（截断到 4KB）写进审计 details，供审计中心下钻查看。
+# 默认 false：过滤条件里可能带敏感值，只存 sha256 摘要。
+log_sql = false
 # 是否对每个 MCP 工具调用都写 audit_log（run_query / run_template_sql /
 # submit_feedback 自带审计，不重复写）。运营分析的「活跃用户」口径依赖它——
 # 关掉后只有取数与反馈落库，会话启动类调用不可见。写入量超预期时可置 false 回退。
@@ -95,11 +133,18 @@ log_all_tools = true
 # 记录），因此默认关闭，由部署方在选定的灰度时点显式开启。
 log_external_meta = false
 
+[client_update]
+# 客户端插件版本落后于已发布版本时，是否在 MCP 工具返回前面加一段「有新版本」提示
+# （让 AI 先停下问用户：现在更新 / 先继续）。提示打扰到用户时置 false 即可停掉，不用发版。
+notice_enabled = true
+# 对哪些渠道提示，逗号分隔（与发布渠道同名）。
+notice_channels = claude-code,codex
+
 [logging]
 level = INFO
 
 [template_render]
-# sql_template 渲染层（见 PRD §7.2.5）。全部有安全默认值，通常不用改。
+# sql_template 渲染层。全部有安全默认值，通常不用改。
 #
 # 应急降级闸门：置 false 后含 Jinja2 语法的模板直接返回 TEMPLATE_ENGINE_DISABLED，
 # 纯 :name 模板不受影响。渲染层出事时"改这一行 + 重启 gateway/admin"即可止血，
@@ -131,3 +176,6 @@ max_response_mb = 64
 # admin 自动重同步已登记表结构的周期（分钟，0=关闭）：远端新增动态列（如 c_N）
 # 与列口径变更靠它落地；只刷新已登记为本源的表，远端新表仍需后台手动接入
 auto_sync_interval_min = 60
+# 远端接受的 SQL 方言（sqlglot 方言名，缺省 duckdb）。网关按它解析 / 校验 / 生成发往本源的 SQL，
+# 必须与远端真实方言一致，否则字符串词法分歧可越过表 ACL。
+# dialect = duckdb

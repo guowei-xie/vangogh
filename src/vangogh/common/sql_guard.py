@@ -1,4 +1,4 @@
-"""SQL AST 白名单校验 + 受限表重写。PRD §7。
+"""SQL AST 白名单校验 + 受限表重写。
 
 只接受 SELECT / WITH...SELECT；逐条收集表/列引用并交给 RoleACL 校验；
 强制注入 LIMIT；禁用危险函数与系统库。
@@ -8,12 +8,14 @@
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import cast
 
 import sqlglot
 from sqlglot import expressions as exp
-from sqlglot.dialects.dialect import Dialect
+from sqlglot.dialects.dialect import Dialect, rename_func
+from sqlglot.dialects.mysql import MySQL
 from sqlglot.tokens import TokenType
 
 from vangogh.common.errors import (
@@ -21,13 +23,34 @@ from vangogh.common.errors import (
     ForbiddenFunc,
     ForbiddenStmt,
     ForbiddenTable,
+    PlatformConfigError,
+    RoleConfigIncomplete,
     SqlParseFailed,
+    VangoghError,
 )
+
+#: 探查结构 / 执行计划的语句：不是写入，拒绝时要指给模型正确的工具，而不是说「写入语句」。
+_INTROSPECT_KEYWORDS = ("SHOW", "DESCRIBE", "DESC", "EXPLAIN")
+_LEADING_KEYWORD = re.compile(r"\s*(?:(?:/\*.*?\*/|--[^\n]*|#[^\n]*)\s*)*([A-Za-z]+)", re.S)
+
+
+def _forbidden_root_message(sql: str, tree: exp.Expression) -> str:
+    # 关键字取原文首词：sqlglot 把 EXPLAIN 也解析成 Describe，按节点类型命名会报错成 DESCRIBE
+    m = _LEADING_KEYWORD.match(sql)
+    keyword = m.group(1).upper() if m else ""
+    if keyword in _INTROSPECT_KEYWORDS:
+        return (
+            f"不支持 {keyword}：看有哪些表请调 list_tables，看列名和类型请调 describe_table；"
+            "SQL 只能是 SELECT"
+        )
+    return f"只允许 SELECT 查询，不能执行 {type(tree).__name__.upper()} 这类写入、修改或管理语句"
+
 
 # 策略：黑名单根类型 + 黑名单函数；其余 read-only 查询形状一律放行，避免每出
 # 一种新 query 节点（PIVOT/QUALIFY/FROM-first/RECURSIVE…）都回头打补丁。
-# read-only DuckDB 是第二道防线，但 ATTACH / COPY TO / INSTALL / PRAGMA 等副作用
-# 命令并不写本库，read-only 拦不住，必须靠本黑名单。
+# 两种执行端共用本黑名单：本地业务库（DuckDB 只读挂载或 MySQL 只读账号 + 只读会话是第二道防线）
+# 与 DuckDB 方言的远程源。ATTACH / COPY TO / INSTALL / PRAGMA / KILL 等
+# 副作用命令不一定"写本库"，只读拦不住，必须靠本黑名单。
 FORBIDDEN_ROOT_TYPES: tuple[type[exp.Expression], ...] = (
     # DML / DDL
     exp.Insert,
@@ -53,6 +76,8 @@ FORBIDDEN_ROOT_TYPES: tuple[type[exp.Expression], ...] = (
     # 元数据（已有 list_tables / describe_table 走 ACL）
     exp.Show,
     exp.Describe,
+    # MySQL：KILL [QUERY] <id> 可中断他人查询（只读账号也能 KILL 同账号线程）
+    exp.Kill,
     # sqlglot 的"未知 SQL"兜底节点：LOAD / VACUUM / EXPLAIN / RESET / EXPORT|IMPORT
     # DATABASE 等都落这里。放行 Command 等于把任意未来 DuckDB 命令暴露给客户端，
     # 故必须拦——代价是 EXPLAIN 也被拦，需要时另开专用通道。
@@ -86,15 +111,96 @@ FORBIDDEN_FUNCS = {
     "GLOB",
     "QUERY",
     "QUERY_TABLE",
+    # MySQL：锁 / 复制等待（可长时间占住连接）、连接号（配合 KILL 定位线程）
+    "IS_FREE_LOCK",
+    "IS_USED_LOCK",
+    "RELEASE_ALL_LOCKS",
+    "MASTER_POS_WAIT",
+    "SOURCE_POS_WAIT",
+    "WAIT_FOR_EXECUTED_GTID_SET",
+    "WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS",
+    "CONNECTION_ID",
 }
 
 SYSTEM_SCHEMAS = {
-    # DuckDB 内置 schema；用户库默认 schema 是 main，不在禁列
+    # MySQL 系统库
     "information_schema",
+    "mysql",
+    "performance_schema",
+    "sys",
+    # DuckDB 内置 schema（远程 DuckDB 方言源）；用户库默认 schema 是 main，不在禁列
     "pg_catalog",
     "system",
     "temp",
 }
+
+BUSINESS_DIALECT = "mysql"
+"""MySQL 业务库的方言名：等于它时启用双引号、库名前缀等 MySQL 专属规则。
+
+本地业务库实际用哪种方言由 ``business_store.dialect()`` 决定；用 DuckDB 时走 DuckDB 规则。
+
+实际解析 / 生成用的是 :class:`_BusinessMySQL`（见 :func:`_sqlglot_dialect`）。"""
+
+
+class _BusinessMySQL(MySQL):
+    """修正 sqlglot MySQL 方言里会让结果静默出错的往返改写。
+
+    守卫会把 SQL 解析成 AST 再生成回去（注入 LIMIT、重写受限表），所以 sqlglot 对某个
+    MySQL 写法"解析成 A、生成成 B"时，引擎执行的就是 B。下列偏差都实测过：
+
+    * ``a DIV b`` → ``CAST(a / b AS SIGNED)``：CAST 四舍五入，``5 DIV 2`` 得 3（应为 2）。
+    * ``VAR_SAMP(x)`` → ``VARIANCE(x)``：MySQL 的 VARIANCE 是**总体**方差，样本方差被静默
+      换成总体方差（显著性检验会偏）；``VAR_POP(x)`` → 不存在的 ``VARIANCE_POP``。
+      连带修解析：MySQL 的 ``VARIANCE`` 本是总体方差，sqlglot 却解析成样本方差节点。
+    * ``GROUP BY a WITH ROLLUP LIMIT 10``：``LIMIT`` 被当成第二个分组列，解析失败。
+      ``LIMIT`` 在 MySQL 是保留字、不可能是裸标识符，从标识符 token 里去掉即可。
+    """
+
+    class Parser(MySQL.Parser):
+        FUNCTIONS = {**MySQL.Parser.FUNCTIONS, "VARIANCE": exp.VariancePop.from_arg_list}
+        ID_VAR_TOKENS = MySQL.Parser.ID_VAR_TOKENS - {TokenType.LIMIT}
+        TABLE_ALIAS_TOKENS = MySQL.Parser.TABLE_ALIAS_TOKENS - {TokenType.LIMIT}
+        ALIAS_TOKENS = MySQL.Parser.ALIAS_TOKENS - {TokenType.LIMIT}
+        COLON_PLACEHOLDER_TOKENS = MySQL.Parser.COLON_PLACEHOLDER_TOKENS - {TokenType.LIMIT}
+
+    class Generator(MySQL.Generator):
+        TRANSFORMS = {
+            **MySQL.Generator.TRANSFORMS,
+            exp.IntDiv: lambda self, e: self.binary(e, "DIV"),
+            exp.Variance: rename_func("VAR_SAMP"),
+            exp.VariancePop: rename_func("VAR_POP"),
+        }
+
+
+_BUSINESS_SQLGLOT_DIALECT = _BusinessMySQL()
+
+
+def _sqlglot_dialect(dialect: str) -> Dialect:
+    """方言名 → sqlglot 方言实例；本地业务库用修正版，远程源用 sqlglot 原生方言。"""
+    if dialect == BUSINESS_DIALECT:
+        return _BUSINESS_SQLGLOT_DIALECT
+    try:
+        return Dialect.get_or_raise(dialect)
+    except ValueError as e:
+        # 方言名来自数据源配置，不是调用方 SQL 的问题
+        raise PlatformConfigError(f"未知的 SQL 方言 {dialect!r}") from e
+
+# 出现在 SELECT 内部即拒绝的节点（与方言无关）：
+# - Into：``SELECT ... INTO @v / INTO t``——sqlglot 会把它重新生成为 CREATE TABLE ... AS，
+#   改写后的 SQL 与原意都是写操作；
+# - Lock：``FOR UPDATE`` / ``FOR SHARE`` 锁定读，只读查询不需要，且会占锁。
+_FORBIDDEN_INNER_NODES: tuple[tuple[type[exp.Expression], str], ...] = (
+    (exp.Into, "禁止 SELECT ... INTO"),
+    (exp.Lock, "禁止锁定读（FOR UPDATE / FOR SHARE）"),
+)
+
+# 仅 MySQL 方言拒绝的节点：会话 / 用户变量读写（``@@sql_mode``、``@x := 1``）。
+# DuckDB 方言里同类 AST 节点另有合法含义（如 ``$1`` 参数、struct 字面量的 ``:=``），不套用。
+_MYSQL_FORBIDDEN_INNER_NODES: tuple[tuple[type[exp.Expression], str], ...] = (
+    (exp.SessionParameter, "禁止读取系统变量（@@...）"),
+    (exp.Parameter, "禁止使用用户变量（@...）"),
+    (exp.PropertyEQ, "禁止变量赋值（:=）"),
+)
 
 
 DENY_PREFIX = "!"
@@ -158,7 +264,7 @@ class RoleACL:
     # 即：授权了某表即默认可查其全部列，除非显式用 "!col" 禁止个别列。
     allowed_tables: dict[str, list[str]] = field(default_factory=dict)
     # table_name -> row_filter_sql 片段（**静态** SQL 条件，如 "dept_id = 1"；
-    # 不支持按调用者取值的占位符，见 PRD §7.4）
+    # 不支持按调用者取值的占位符，见）
     row_filters: dict[str, str] = field(default_factory=dict)
     # 派生缓存，由 __post_init__ 填充；不参与构造、比较与 repr
     _denied: dict[str, set[str]] = field(
@@ -302,19 +408,9 @@ def _resolve_default_table(refs: list[tuple[str, str]]) -> str | None:
     return uniq[0] if len(uniq) == 1 else None
 
 
-def _parse_single_statement(sql: str, dialect: str) -> exp.Expression:
-    """解析出**恰好一条** SELECT 语句，否则抛对应的 VangoghError。
-
-    `validate_sql` 与 `extract_table_names` 共用这道前置闸门。分号检查刻意早于 parse：
-    sqlglot 对 "SELECT 1; DROP TABLE x" 可能只返回第一条，这是防御纵深的第一道闸。
-    分号按词法 token 判断而非裸子串：字符串字面量 / 引号标识符 / 注释里的 ';'
-    （如 ``string_agg(col, ';')``）不是语句分隔符，不应误拦。
-    两个入口共用一份实现，才不会出现"一个入口认为是单语句、另一个不认"的分歧。
-    """
-    try:
-        d = Dialect.get_or_raise(dialect)
-    except ValueError as e:
-        raise SqlParseFailed(str(e)) from e
+def _single_statement_tokens(sql: str, dialect: str) -> tuple[Dialect, list]:
+    """分词并确认只有一条语句（返回方言与去掉末尾分号的 token 流）。"""
+    d = _sqlglot_dialect(dialect)
     try:
         # 只分一次词：分号检查与 parser 用同一份 token 流
         tokens = d.tokenize(sql)
@@ -324,20 +420,76 @@ def _parse_single_statement(sql: str, dialect: str) -> exp.Expression:
     while tokens and tokens[-1].token_type == TokenType.SEMICOLON:
         tokens.pop()
     if not tokens:
-        raise SqlParseFailed("empty sql")
+        raise SqlParseFailed("SQL 是空的")
     if any(t.token_type == TokenType.SEMICOLON for t in tokens):
-        raise ForbiddenStmt("禁止多语句")
+        raise ForbiddenStmt("禁止多语句：一次只能执行一条 SQL，请拆成多次查询")
+    return d, tokens
+
+
+def _parse_failed(e: sqlglot.errors.ParseError) -> SqlParseFailed:
+    """sqlglot 报错 → 只留原因、行列位置和出错片段（原文带 ANSI 高亮和整段 SQL）。"""
+    info = e.errors[0] if getattr(e, "errors", None) else {}
+    snippet = (info.get("start_context") or "")[-25:] + (info.get("highlight") or "")
+    return SqlParseFailed(
+        info.get("description") or str(e),
+        line=info.get("line"),
+        col=info.get("col"),
+        snippet=snippet or None,
+    )
+
+
+def _reject_double_quoted(
+    sql: str, tokens: list, what: str, error: type[VangoghError] = ForbiddenStmt,
+) -> None:
+    """MySQL 方言下拒绝双引号字面量。
+
+    DuckDB 习惯里 ``"col"`` 是列名，MySQL 默认（未开 ANSI_QUOTES）把它当字符串：
+    ``SELECT "city_level" … GROUP BY "city_level"`` 不报错，静默返回常量——结果全错
+    且没有任何信号。agent 与存量资产都有大量 DuckDB 习惯，只能在词法层 fail-closed。
+
+    唯一放行 ``AS "别名"``：MySQL 把它当别名，语义与 DuckDB 一致、不会算错。
+    ``error`` 由调用方按来源决定：调用方写的 SQL 是 FORBIDDEN_STMT，运营配的片段是配置问题。
+    """
+    for i, tok in enumerate(tokens):
+        if tok.token_type == TokenType.STRING and sql[tok.start] == '"':
+            if i and tokens[i - 1].token_type == TokenType.ALIAS:
+                continue
+            raise error(
+                f"{what}含双引号 {sql[tok.start:tok.end + 1]}：本地业务库是 MySQL 方言，"
+                "双引号是字符串而不是列名，会静默算错。列名 / 别名用反引号 `col`，字符串用单引号 'x'"
+            )
+
+
+def reject_multi_statement(sql: str, dialect: str = BUSINESS_DIALECT) -> None:
+    """只做"恰好一条语句"的词法检查，不解析语义（admin 临时查询通道用）。"""
+    _single_statement_tokens(sql, dialect)
+
+
+def _parse_single_statement(
+    sql: str, dialect: str, *, reject_double_quotes: bool = False
+) -> exp.Expression:
+    """解析出**恰好一条** SELECT 语句，否则抛对应的 VangoghError。
+
+    `validate_sql` 与 `extract_table_names` 共用这道前置闸门。分号检查刻意早于 parse：
+    sqlglot 对 "SELECT 1; DROP TABLE x" 可能只返回第一条，这是防御纵深的第一道闸。
+    分号按词法 token 判断而非裸子串：字符串字面量 / 引号标识符 / 注释里的 ';'
+    （如 ``string_agg(col, ';')``）不是语句分隔符，不应误拦。
+    两个入口共用一份实现，才不会出现"一个入口认为是单语句、另一个不认"的分歧。
+    """
+    d, tokens = _single_statement_tokens(sql, dialect)
+    if reject_double_quotes:
+        _reject_double_quoted(sql, tokens, "SQL ")
     try:
         parsed = d.parser().parse(tokens, sql)
     except sqlglot.errors.ParseError as e:
-        raise SqlParseFailed(str(e)) from e
+        raise _parse_failed(e) from e
     stmts = [p for p in parsed if p is not None]
     if len(stmts) != 1:  # 分号已在上面拦过，这里只是防御纵深
-        raise ForbiddenStmt("禁止多语句")
+        raise ForbiddenStmt("禁止多语句：一次只能执行一条 SQL，请拆成多次查询")
     return cast(exp.Expression, stmts[0])
 
 
-def extract_table_names(sql: str, dialect: str = "duckdb") -> list[str]:
+def extract_table_names(sql: str, dialect: str = BUSINESS_DIALECT) -> list[str]:
     """只解析出真实表名（跳过 CTE 别名），不做任何 ACL 校验。
 
     存在意义：``run_guarded_select`` 需要在调 :func:`validate_sql` **之前**拿到表元数据
@@ -355,7 +507,7 @@ def effective_denied_columns(
 ) -> set[str]:
     """该表**实际会被执行**的禁列——检查层与重写层必须读同一份。
 
-    与真实列取交集，是因为 ``EXCLUDE`` 一个不存在的列会让 DuckDB 报 BinderException，
+    与真实列取交集，是因为裁掉一个不存在的列会让引擎报错（DuckDB ``EXCLUDE`` 报 BinderException），
     数仓改个列名就会让该角色的所有查询一起失败（详见 :func:`_rewrite_restricted_tables`）。
     但交集只能在**确知真实列**时做：
 
@@ -372,7 +524,24 @@ def effective_denied_columns(
     if not denied or columns_by_table is None:
         return denied
     real_cols = columns_by_table.get(table)
-    return denied if real_cols is None else denied & real_cols
+    # 空集同样按"不知道"处理：columns_json 登记成 [] 时交集会把禁列全部抹掉
+    return denied & real_cols if real_cols else denied
+
+
+def _parse_row_filter(row_filter: str, dialect: str) -> exp.Expression:
+    """解析行过滤片段；MySQL 方言下拒绝双引号。
+
+    存量行过滤按 DuckDB 写，``"col" = 'x'`` 里的双引号是标识符；MySQL 默认把双引号当
+    字符串，同一片段会静默变成常量比较——``<>`` / ``NOT IN`` 形态恒真，过滤整体失效。
+    无法判断原意，只能 fail-closed 拒绝，由运营改成反引号。
+    """
+    d = _sqlglot_dialect(dialect)
+    if dialect == BUSINESS_DIALECT:
+        # 行过滤是运营配的，不是调用方写的 SQL；报配置问题，免得模型反复改写自己的 SQL
+        _reject_double_quoted(
+            row_filter, d.tokenize(row_filter), "角色包的行过滤条件", RoleConfigIncomplete,
+        )
+    return sqlglot.parse_one(row_filter, dialect=d)
 
 
 def _rewrite_restricted_tables(
@@ -380,10 +549,19 @@ def _rewrite_restricted_tables(
     role_acl: RoleACL,
     columns_by_table: dict[str, set[str]] | None,
     dialect: str,
+    ordered_columns_by_table: dict[str, list[str]] | None = None,
 ) -> None:
     """把受限表的**每个引用点**就地替换成已裁列 + 已过滤的内联子查询。
 
-    ``FROM t`` → ``FROM (SELECT * EXCLUDE (禁列...) FROM t WHERE 行过滤) AS t``
+    ``FROM t`` → ``FROM (SELECT <裁掉禁列后的列> FROM t WHERE 行过滤) AS t``
+
+    "裁列"按方言二选一：
+
+    * DuckDB 方言（远程 DuckDB 源）：``SELECT * EXCLUDE (禁列...)``——不依赖列清单，
+      远端动态新增的列（如按类别展开的 ``c_N``）天然可见；
+    * 其它方言（本地业务库 MySQL）：没有 ``* EXCLUDE``，按 ``ordered_columns_by_table``
+      展开成**显式列清单**。该表没有登记列清单时无从安全裁列，**fail-closed 拒绝**查询，
+      而不是退回 ``SELECT *`` 把禁列放出去。
 
     ## 为什么要有这一层（而不是只靠列 ACL 检查）
 
@@ -391,13 +569,14 @@ def _rewrite_restricted_tables(
     派生表输出列（``(SELECT ...) s`` 的 ``s.col``）这些形态仍判不出归属，只能跳过——
     那是一个可绕过点，UNION 形态同样穿得过去。重写层不做归属推断：
     被禁的列在子查询的输出里**根本不存在**，怎么 JOIN、怎么嵌套、怎么 UNION 都拿不到，
-    由 DuckDB 的 Binder 直接拒绝。
+    由引擎直接拒绝（列不存在）。
 
     两层刻意并存、各司其职：**检查层管报错友好**（显式引用禁列时抛 FORBIDDEN_COLUMN，
     agent 一看就知道别再试了），**重写层管真的拦住**（兜住检查层判不出的那些形态，
     代价是错误信息退化成 Binder Error，由 business_db 的错误映射补回来）。
 
-    ## 三条边界都是实测出来的，勿凭直觉简化
+    ## 三条边界都是实测出来的，勿凭直觉简化（DuckDB ``EXCLUDE`` 路径；MySQL 显式列清单路径
+    ## 的对应处理：不存在的列同样先与真实列取交集，排空 / 无列清单直接 fail-closed 拒绝）
 
     * ``EXCLUDE`` 一个**不存在**的列 → ``BinderException``，会让该角色的所有查询一起失败。
       所以禁列必须与 ``columns_by_table`` 取交集：数仓把列改名后，残留的 ``!旧列名``
@@ -411,8 +590,8 @@ def _rewrite_restricted_tables(
 
     残余的引擎依赖：本层拦下的禁列靠引擎报错 + 正则识别 + 按 ACL 反推才能还原成
     ``FORBIDDEN_COLUMN``（见 ``query_service._reclassify_denied_column``），三个关节都
-    依赖 DuckDB 的英文文案，远程源上直接失效。别名形态已由检查层的 :func:`_table_aliases`
-    静态接管，剩下的是**派生表输出列**（``(SELECT ...) s`` 的 ``s.col``）——要静态判定
+    依赖本地业务库的报错文案，远程源上直接失效。
+    别名形态已由检查层的 :func:`_table_aliases` 静态接管，剩下的是**派生表输出列**（``(SELECT ...) s`` 的 ``s.col``）——要静态判定
     它得做列级溯源（子查询输出列 → 底表列），那是另一件事。
     """
     if not role_acl.has_restrictions():
@@ -435,18 +614,58 @@ def _rewrite_restricted_tables(
         source = tb.copy()
         source.set("alias", None)
 
-        star = exp.Star(except_=[exp.column(c) for c in sorted(denied)]) if denied else exp.Star()
-        inner = exp.Select().select(star).from_(source)
+        if not denied:
+            projection: list[exp.Expression] = [exp.Star()]
+        elif dialect == "duckdb":  # 只有 DuckDB 支持 * EXCLUDE
+            projection = [exp.Star(except_=[exp.column(c) for c in sorted(denied)])]
+        else:
+            ordered = (ordered_columns_by_table or {}).get(name)
+            if not ordered:
+                raise RoleConfigIncomplete(
+                    f"表 {name} 配有禁查列但未登记列清单（tables_meta.columns_json），"
+                    "无法安全裁列；需要运营补登表结构",
+                    table=name,
+                )
+            projection = [
+                exp.column(exp.to_identifier(c, quoted=True))
+                for c in ordered
+                if c not in denied
+            ]
+            if not projection:
+                raise RoleConfigIncomplete(
+                    f"表 {name} 的全部列都被禁查，当前角色实际查不了这张表；需要运营调整权限配置",
+                    table=name,
+                )
+        inner = exp.Select().select(*projection).from_(source)
         if row_filter:
-            inner = inner.where(sqlglot.parse_one(row_filter, dialect=dialect))
+            inner = inner.where(_parse_row_filter(row_filter, dialect))
 
         tb.replace(
             exp.Subquery(this=inner, alias=exp.TableAlias(this=exp.to_identifier(alias)))
         )
 
 
+def count_rewrite(sql: str, dialect: str = BUSINESS_DIALECT) -> tuple[str | None, bool]:
+    """给已过守卫的 SQL 生成「总行数」查询，并看最外层有没有 ORDER BY。
+
+    返回 ``(count_sql, has_order)``：count_sql 是去掉最外层 LIMIT/OFFSET 后包一层
+    ``SELECT COUNT(*) FROM (...) AS _vangogh_cnt``；顶层不是 SELECT / 集合运算时为 None。
+    输入必须是 ``validate_sql`` 产出的 SQL（ACL 改写已完成），去掉 LIMIT 不会放宽权限。
+    """
+    d = _sqlglot_dialect(dialect)
+    tree = sqlglot.parse_one(sql, dialect=d)
+    sel = tree.this if isinstance(tree, exp.With) else tree
+    if not isinstance(sel, (exp.Select, exp.SetOperation)):
+        return None, False
+    has_order = sel.args.get("order") is not None
+    sel.set("limit", None)
+    sel.set("offset", None)
+    count = exp.select(exp.Count(this=exp.Star())).from_(tree.subquery("_vangogh_cnt"))
+    return count.sql(dialect=d), has_order
+
+
 def _enforce_limit(
-    sql: str, default: int, max_rows: int, dialect: str = "duckdb"
+    sql: str, default: int, max_rows: int, dialect: str = BUSINESS_DIALECT
 ) -> tuple[str, bool, bool, int]:
     """对最外层 SELECT 注入或截断 LIMIT，防止全表扫描打穿业务库。
 
@@ -457,7 +676,8 @@ def _enforce_limit(
 
     仅修改最外层——子查询/CTE 内部 LIMIT 由业务自决，不干预。
     """
-    tree = sqlglot.parse_one(sql, dialect=dialect)
+    d = _sqlglot_dialect(dialect)
+    tree = sqlglot.parse_one(sql, dialect=d)
     if isinstance(tree, exp.With):
         sel = tree.this
     elif isinstance(tree, (exp.Select, exp.SetOperation)):
@@ -473,20 +693,23 @@ def _enforce_limit(
         effective = default
         auto_applied = True
     else:
-        try:
-            n = int(str(limit.expression))
+        expr = limit.expression
+        # 取字面量本身的值，不能 int(str(expr))：`LIMIT 3 -- 注释` 的注释挂在字面量上，
+        # str() 会带出 `3 /* 注释 */` 导致解析失败、被静默放大成 default。
+        if isinstance(expr, exp.Literal) and expr.is_int:
+            n = int(expr.this)
             if n > max_rows:
                 limit.set("expression", exp.Literal.number(max_rows))
                 effective = max_rows
                 auto_truncated = True
             else:
                 effective = n
-        except Exception:  # noqa: BLE001
+        else:
             # LIMIT 表达式非字面量（如子查询）时保守降为 default
             limit.set("expression", exp.Literal.number(default))
             effective = default
             auto_truncated = True
-    return tree.sql(dialect=dialect), auto_applied, auto_truncated, effective
+    return tree.sql(dialect=d), auto_applied, auto_truncated, effective
 
 
 def validate_sql(
@@ -495,8 +718,9 @@ def validate_sql(
     *,
     default_limit: int = 1000,
     max_rows: int = 10000,
-    dialect: str = "duckdb",
+    dialect: str = BUSINESS_DIALECT,
     columns_by_table: dict[str, set[str]] | None = None,
+    ordered_columns_by_table: dict[str, list[str]] | None = None,
 ) -> GuardResult:
     """SQL 安全校验主入口。
 
@@ -508,11 +732,46 @@ def validate_sql(
     ``columns_by_table``（表名 → 真实列名集合，取自 ``tables_meta.columns_json``）供
     重写层给禁列取交集用，见 :func:`_rewrite_restricted_tables`。不传时禁列不取交集
     （fail-closed），行为仍然正确，只是遇到陈旧禁列会让 SQL 炸在 Binder 上。
+
+    ``ordered_columns_by_table``（表名 → 按定义顺序的真实列名）供非 DuckDB 方言的
+    重写层把 ``SELECT *`` 展开成显式列清单——MySQL 没有 ``* EXCLUDE``。只传它时，
+    ``columns_by_table`` 由它派生。
+
+    ``dialect`` 必须与**执行端**一致（本地业务库按所选引擎、远程源按其配置）：
+    解析与生成用错方言时，字符串 / 注释的词法分歧可以把一段 SQL 藏进字面量里越过表 ACL。
     """
-    tree = _parse_single_statement(sql, dialect)
+    if ordered_columns_by_table is not None:
+        # 空列清单（columns_json 登记成 []）= 未登记：丢掉，让重写层 fail-closed
+        ordered_columns_by_table = {t: cs for t, cs in ordered_columns_by_table.items() if cs}
+        if columns_by_table is None:
+            columns_by_table = {t: set(cs) for t, cs in ordered_columns_by_table.items()}
+
+    # 双引号检查只在正式校验、且确定落本地业务库时做：extract_table_names 会先按 MySQL
+    # 宽松取表名来选源，在那里拦会把远程 DuckDB 源（双引号是标识符）一起误拦。
+    tree = _parse_single_statement(
+        sql, dialect, reject_double_quotes=dialect == BUSINESS_DIALECT
+    )
 
     if isinstance(tree, FORBIDDEN_ROOT_TYPES):
-        raise ForbiddenStmt(f"禁止 {type(tree).__name__}")
+        raise ForbiddenStmt(_forbidden_root_message(sql, tree))
+
+    # 一次遍历：内部禁用节点即拒；顺带收集调用方自带的优化器提示（/*+ ... */）剥掉——
+    # MAX_EXECUTION_TIME 可覆盖网关的服务端超时，SET_VAR(sql_mode=...) 可改写会话语义
+    # （如关掉反斜杠转义让词法分歧复活）。
+    inner_rules = dict(_FORBIDDEN_INNER_NODES)
+    if dialect == BUSINESS_DIALECT:
+        inner_rules.update(_MYSQL_FORBIDDEN_INNER_NODES)
+    forbidden_types = tuple(inner_rules)
+    hints: list[exp.Expression] = []
+    for node in tree.walk():
+        if isinstance(node, forbidden_types):
+            raise ForbiddenStmt(
+                next(r for t, r in inner_rules.items() if isinstance(node, t))
+            )
+        if isinstance(node, exp.Hint):
+            hints.append(node)
+    for hint in hints:
+        hint.pop()
 
     # exp.Anonymous 捕获 sqlglot 不认识的自定义函数名，exp.Func 捕获已知函数
     for f in tree.find_all(exp.Anonymous):
@@ -531,12 +790,18 @@ def validate_sql(
     for db, table in refs:
         if db.lower() in SYSTEM_SCHEMAS:
             raise ForbiddenStmt(f"禁止访问系统库 {db}")
+    # 表 ACL 只认表名：本地业务库上 `其它库.同名表` 会读到只读账号可见的别的库。
+    # 本地 SQL 一律只写表名（库由连接决定），带库名 / catalog 限定直接拒。
+    if dialect == BUSINESS_DIALECT:
+        for t in tree.find_all(exp.Table):
+            if t.args.get("db") or t.args.get("catalog"):
+                raise ForbiddenStmt(f"业务库表不允许带库名前缀：{t.sql(dialect=dialect)}，只写表名")
 
     # 表 ACL
     visible_tables: list[str] = []
     for _db, table in refs:
         if not role_acl.table_allowed(table):
-            raise ForbiddenTable(table, role_acl.role_code)
+            raise ForbiddenTable(table, role_acl.role_code, list(role_acl.allowed_tables))
         visible_tables.append(table)
 
     # 列 ACL（黑名单语义：默认全列可查，仅拦 "!col" 禁列；敏感值脱敏在结果集层另行处理）
@@ -571,9 +836,11 @@ def validate_sql(
 
     # 受限表重写：把禁列与行过滤固化进每个表引用点自己的子查询（取代旧的"row_filter
     # 注入最外层 WHERE"，那条路在 SetOperation 上无处可挂、自连接也只过滤一次）。
-    _rewrite_restricted_tables(tree, role_acl, columns_by_table, dialect)
+    _rewrite_restricted_tables(
+        tree, role_acl, columns_by_table, dialect, ordered_columns_by_table
+    )
 
-    final_sql = tree.sql(dialect=dialect)
+    final_sql = tree.sql(dialect=_sqlglot_dialect(dialect))
     final_sql, auto_applied, auto_truncated, effective = _enforce_limit(
         final_sql, default=default_limit, max_rows=max_rows, dialect=dialect
     )

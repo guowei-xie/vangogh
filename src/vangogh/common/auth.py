@@ -1,4 +1,4 @@
-"""Token 鉴权与生成。PRD §6。"""
+"""Token 鉴权与生成。"""
 from __future__ import annotations
 
 import base64
@@ -169,5 +169,17 @@ async def resolve_role(
         )
     ).scalar_one_or_none()
     if row is None or row.id not in ctx.role_pack_ids:
-        raise RoleNotGranted(role_code)
+        # 列出可用角色：模型多半是把编码写错了（大小写、- 与 _），看到正确清单就能改对
+        available: list[str] = []
+        if ctx.role_pack_ids:
+            available = sorted(
+                (
+                    await session.execute(
+                        select(RolePack.code)
+                        .where(RolePack.id.in_(ctx.role_pack_ids))
+                        .where(RolePack.status == "active")
+                    )
+                ).scalars().all()
+            )
+        raise RoleNotGranted(role_code, available)
     return row

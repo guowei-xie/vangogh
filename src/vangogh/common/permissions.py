@@ -11,7 +11,6 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Literal
 
-
 PermAction = Literal["read", "write"]
 
 
@@ -73,6 +72,15 @@ BUILTIN_OPERATOR_ROLE_NAME = "角色运营"
 BUILTIN_OPERATOR_ROLE_PERMS: frozenset[str] = frozenset({
     "asset_graph.read",  # 资产全景：绑定运营只看本角色子图（路由侧裁剪）
     "content_assets.read",  # 默认可查看内容资产（指标/方法/SQL/提示词/工作流），便于审批时对照现状
+    # 以下五个让绑定运营能走完「提案 → apply → 组装版本 → 发布」；范围收敛不靠权限码，
+    # 靠 admin/services/scope_svc.py：提案与角色包只见本角色，角色包写动作只放开
+    # OPERATOR_ROLE_PACK_ACTIONS，新版本的表范围不得超出已发布版本。
+    # 刻意不给 content_assets.write / tables.write / duckdb.query：资产变更只走提案。
+    "change_proposals.read",
+    "change_proposals.write",
+    "role_packs.read",
+    "role_packs.write",
+    "tables.read",  # 表元数据只读：组装版本、写 SQL 模板要对照列
     "feedback.read",
     "feedback.write",
     "feedback_materials.read",
