@@ -7,8 +7,8 @@
 
 规则：
 - 文件不存在则创建（优先使用插件包内 `defaults/preferences.md`）
-- 用 fcntl.flock 防并发
-- 单文件硬上限 20KB（与服务端 sync 上限对齐；超出退出码 3，提示用户整理）
+- 用 fcntl.flock 防并发（Windows 没有 fcntl：由调用方 vangogh_codex.py pref append 持有的 .sync_pref.lock 防并发）
+- 单文件上限 1000 字（与服务端一致；超出退出码 3，提示用户精简）
 - 每次追加固定格式：
       <!-- appended by data-collector @ ISO_TS -->
       ## <section_title>
@@ -16,12 +16,18 @@
 """
 from __future__ import annotations
 
-import fcntl
 import os
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+from local_config import SOURCE_CLIENT
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 # Windows 兼容层（UTF-8 I/O + BOM 容忍）
 _HERE = __import__("pathlib").Path(__file__).resolve().parent
@@ -38,13 +44,17 @@ except Exception:  # noqa: BLE001
     def force_utf8_io() -> None:  # type: ignore[no-redef]
         return
 
-MAX_BYTES = 20 * 1024  # 与服务端 sync_pref.PREF_MAX_BYTES / mcp_handlers._PREF_MAX_BYTES 对齐
+# 上限唯一出处（客户端侧）在 sync_pref
+from sync_pref import PREF_MAX_CHARS as MAX_CHARS  # type: ignore  # noqa: E402
+
 HEADER = "# preferences.md\n\n"
-SOURCE_CLIENT = "codex"
 
 
 def _try_push_sync() -> None:
-    """append 成功后异步推一次远端；失败不阻塞。"""
+    """append 成功后异步推一次远端；失败不阻塞、不抛错。
+
+    sync_pref.py 自己处理 sync_enabled=false / 网络不通 / 冲突。
+    """
     here = Path(__file__).resolve().parent
     candidates = (
         here / "_shared" / "sync_pref.py",
@@ -55,7 +65,7 @@ def _try_push_sync() -> None:
             env = os.environ.copy()
             env.setdefault("VANGOGH_SOURCE_CLIENT", SOURCE_CLIENT)
             try:
-                subprocess.Popen(  # noqa: S603
+                subprocess.Popen(  # noqa: S603 - 受控脚本路径
                     [sys.executable, str(script), "push"],
                     env=env,
                     stdout=subprocess.DEVNULL,
@@ -75,19 +85,7 @@ def _resolve_pref_path() -> Path:
 
 
 def _default_pref_content() -> str:
-    candidates = []
-    plugin_root = (
-        os.environ.get("CODEX_PLUGIN_ROOT")
-        or os.environ.get("CLAUDE_PLUGIN_ROOT")
-        or os.environ.get("VANGOGH_PLUGIN_DIR")
-    )
-    if plugin_root:
-        candidates.append(Path(plugin_root) / "defaults" / "preferences.md")
-    candidates.append(Path(__file__).resolve().parents[1] / "defaults" / "preferences.md")
-
-    home = os.environ.get("HOME")
-    if home:
-        candidates.append(Path(home) / ".vangogh" / "plugin" / "defaults" / "preferences.md")
+    candidates = (Path(__file__).resolve().parents[1] / "defaults" / "preferences.md",)
 
     for path in candidates:
         try:
@@ -113,23 +111,24 @@ def main(argv: list[str]) -> int:
     path = _resolve_pref_path()
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    ts = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    ts = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")  # noqa: UP017 - Python 3.9
     block = f"\n<!-- appended by data-collector @ {ts} -->\n## {section}\n{body}\n"
 
     with open(path, "a+", encoding="utf-8") as fp:
-        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
         try:
+            fp.seek(0)
+            existing = fp.read()
             fp.seek(0, os.SEEK_END)
-            size = fp.tell()
-            if size == 0:
-                default_content = _default_pref_content()
-                fp.write(default_content)
-                size = len(default_content.encode("utf-8"))
+            if not existing:
+                existing = _default_pref_content()
+                fp.write(existing)
 
-            if size + len(block.encode("utf-8")) > MAX_BYTES:
+            if len((existing + block).strip()) > MAX_CHARS:
                 print(
-                    f"[append_pref] preferences.md 超过 {MAX_BYTES} 字节上限，"
-                    "请手动整理后再追加",
+                    f"[append_pref] preferences.md 追加后会超过 {MAX_CHARS} 字上限，"
+                    "请先精简已有内容再追加",
                     file=sys.stderr,
                 )
                 return 3
@@ -138,7 +137,8 @@ def main(argv: list[str]) -> int:
             fp.flush()
             os.fsync(fp.fileno())
         finally:
-            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
 
     print(f"[append_pref] appended to {path} ({len(block)} bytes)")
     _try_push_sync()

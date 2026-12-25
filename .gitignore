@@ -28,7 +28,6 @@ src/vangogh/admin/web/pnpm-workspace.yaml
 
 # plugin / skill 发布产物（由 scripts/build_plugin_release.sh 生成，不入库）
 static/download/claude-plugin/
-static/download/codex-plugin/
 static/download/openclaw-plugin/
 static/download/skill-vangogh-operate/
 
@@ -49,3 +48,10 @@ vangogh-course/
 
 # 本地示范业务库（make demo-data 生成）
 data/
+
+# Codex 插件构建产物
+static/download/codex-plugin/
+
+# Claude Code 插件的运行时 / 构建期生成物（在源码树里用 --plugin-dir 调试时会生成）
+plugins/claude-code/vangogh/agents/
+plugins/claude-code/vangogh/skills/vangogh-role-*/

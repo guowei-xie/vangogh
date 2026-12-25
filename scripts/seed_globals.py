@@ -62,7 +62,7 @@ async def _seed_data_collector_agent(session: AsyncSession) -> None:
 
     row = SystemAgent(
         name="data-collector",
-        version="0.1.0",
+        version="0.2.0",
         content_md=content,
         checksum=checksum,
         status="active",

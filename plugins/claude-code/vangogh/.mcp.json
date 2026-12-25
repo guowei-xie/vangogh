@@ -3,9 +3,8 @@
     "vangogh": {
       "type": "http",
       "url": "${VANGOGH_GATEWAY_URL}/mcp/v1",
-      "headers": {
-        "Authorization": "Bearer ${VANGOGH_TOKEN}"
-      }
+      "headersHelper": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/mcp_headers.sh\"",
+      "timeout": 60000
     }
   }
 }

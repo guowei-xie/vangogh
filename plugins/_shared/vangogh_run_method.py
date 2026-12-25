@@ -13,7 +13,8 @@ invoker 做四件事：
 1. 读 `<method_id>.json`，对入参做必填 / 多余字段 / 浅类型校验；
 2. 把入参以 `params = json.loads(<safe>)` 形式拼到 `<method_id>.py.tpl` **前面**，
    形成完整可执行源——脚本作者直接 `params["xxx"]` 取值，无需 argparse；
-3. 写到 `~/.vangogh/cache/.run/<method_id>.<sha8>.py`，subprocess 跑；
+3. 写到 `$VANGOGH_HOME/.run/<method_id>.<sha8>.py`（默认 `~/.vangogh/.run/`），subprocess 跑；
+   超过 `VANGOGH_METHOD_TIMEOUT` 秒（默认 300）就终止，避免脚本卡死把会话一起拖住；
 4. 透传 stdout / stderr / exit code；失败时 stderr 首行固定形如
    `VANGOGH_METHOD_ERROR <method_id> <kind>`，便于 stop hook / data-collector 抽取。
 
@@ -25,6 +26,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -47,6 +49,17 @@ ERR_SCHEMA_MISSING = "SCHEMA_MISSING"
 ERR_SCHEMA_INVALID = "SCHEMA_INVALID"
 ERR_TEMPLATE_MISSING = "TEMPLATE_MISSING"
 ERR_EXEC_OSERROR = "EXEC_OSERROR"
+ERR_METHOD_ID = "METHOD_ID"
+ERR_TIMEOUT = "TIMEOUT"
+ERR_DEPS_MISSING = "DEPS_MISSING"
+
+# pip 包名和 import 名不一样的常见分析库
+_IMPORT_NAMES = {"scikit-learn": "sklearn", "pyyaml": "yaml", "python-dateutil": "dateutil", "pillow": "PIL"}
+
+# method_id 会拼进文件名。本文件被拷进各角色 methods/ 目录单独运行，import 不到共享模块，
+# 规则与 _shared/vangogh_ids.py 的 ID_RE 保持一致。
+_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
+_DEFAULT_TIMEOUT_S = 300
 
 _EXIT_USAGE = 64
 _EXIT_PARAMS = 65
@@ -177,25 +190,85 @@ def _gc_run_dir(run_dir: Path) -> None:
             pass
 
 
-def _run(method_id: str, source: str, run_dir: Path) -> int:
+def _run(method_id: str, source: str, run_dir: Path, deps: object = None) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:8]
     out_path = run_dir / f"{method_id}.{digest}.py"
     out_path.write_text(source, encoding="utf-8")
     _gc_run_dir(run_dir)
+    timeout = _timeout_seconds()
     try:
+        # stderr 先收起来：脚本失败且缺库时，要让 DEPS_MISSING 排在 stderr 首行（契约见文件头），
+        # 堆栈跟在后面。stdout 照常直通。
         proc = subprocess.run(
             [sys.executable, str(out_path)],
             check=False,
+            timeout=timeout,
+            stderr=subprocess.PIPE,
         )
+    except subprocess.TimeoutExpired as e:
+        _err(method_id, ERR_TIMEOUT, f"脚本运行超过 {timeout} 秒已终止（可用环境变量 VANGOGH_METHOD_TIMEOUT 调整）")
+        _replay_stderr(e.stderr)
+        return _EXIT_RUNTIME
     except OSError as e:
         _err(method_id, ERR_EXEC_OSERROR, f"启动 python3 失败: {e}")
         return _EXIT_RUNTIME
+    if proc.returncode != 0:
+        # 用户自己的 python3 没装分析库是最常见的失败原因，光看 ModuleNotFoundError 的堆栈不知道该怎么办。
+        missing = _missing_deps(deps)
+        if missing:
+            names = ", ".join(name for name, _spec in missing)
+            specs = " ".join(f'"{spec}"' if spec != name else name for name, spec in missing)
+            _err(method_id, ERR_DEPS_MISSING,
+                 f"当前 Python（{sys.executable}）缺少这个方法需要的库：{names}。"
+                 f"请先安装再重试：{sys.executable} -m pip install {specs}")
+    _replay_stderr(proc.stderr)
     return proc.returncode
+
+
+def _replay_stderr(data: object) -> None:
+    if not data:
+        return
+    text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else str(data)
+    sys.stderr.write(text)
+    sys.stderr.flush()
+
+
+def _timeout_seconds() -> int:
+    try:
+        value = int(os.environ.get("VANGOGH_METHOD_TIMEOUT") or _DEFAULT_TIMEOUT_S)
+    except ValueError:
+        return _DEFAULT_TIMEOUT_S
+    return value if value > 0 else _DEFAULT_TIMEOUT_S
 
 
 def _resolve_methods_dir() -> Path:
     return Path(__file__).resolve().parent
+
+
+def _missing_deps(recommended: object) -> list[tuple[str, str]]:
+    """方法声明的依赖里，当前解释器 import 不到的包：(包名, 带版本约束的原写法)。
+
+    声明格式宽松：逗号 / 分号 / 换行分隔，可带版本号（``pandas>=1.0``；约束里不能有空格）。
+    """
+    import importlib.util
+
+    text = " ".join(recommended) if isinstance(recommended, list) else str(recommended or "")
+    missing = []
+    for raw in re.split(r"[,;\s]+", text):
+        name = re.split(r"[<>=!~\[]", raw, maxsplit=1)[0].strip()
+        if not name or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+            continue
+        # 约束部分只留安全字符，免得拼进安装命令后变成别的东西
+        spec = raw.strip() if re.fullmatch(r"[A-Za-z0-9_.\-\[\]<>=!~*+]+", raw.strip()) else name
+        module = _IMPORT_NAMES.get(name.lower(), name.replace("-", "_"))
+        try:
+            found = importlib.util.find_spec(module.split(".")[0]) is not None
+        except (ImportError, ValueError):
+            found = False
+        if not found and all(name != seen for seen, _spec in missing):
+            missing.append((name, spec))
+    return missing
 
 
 def _resolve_run_dir() -> Path:
@@ -219,6 +292,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     method_id: str = args.method_id
+    if not _ID_RE.match(method_id):
+        _err(method_id, ERR_METHOD_ID, "method_id 只能包含字母、数字和 . _ -")
+        return _EXIT_USAGE
     try:
         params = json.loads(args.params_json)
     except json.JSONDecodeError as e:
@@ -239,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
 
     tpl_body = _load_template(methods_dir, method_id)
     source = _compose_source(params, tpl_body, method_id)
-    return _run(method_id, source, _resolve_run_dir())
+    return _run(method_id, source, _resolve_run_dir(), schema.get("recommended_deps"))
 
 
 if __name__ == "__main__":

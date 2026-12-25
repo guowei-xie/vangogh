@@ -12,7 +12,6 @@
 #   1. 不会覆盖已存在的 deploy/config/config.ini，也不会安装进程托管（脚本末尾打印后续步骤提示）。
 #   2. --with-plugins 依赖 [server].gateway_url（取自 deploy/config/config.ini，回落 config.dev.ini）；
 #      也可用 VANGOGH_RELEASE_GATEWAY_URL 临时覆盖。
-#   3. --with-plugins 会额外要求 pnpm（openclaw 端是 TS 源码包，需 pnpm ^10.x；前端 SPA 仍走 npm）。
 set -euo pipefail
 
 export LC_ALL=C
@@ -113,11 +112,7 @@ if [[ "$WITH_PLUGINS" -eq 1 ]]; then
   if [[ ! -f "$CONFIG_INI" && -z "${VANGOGH_RELEASE_GATEWAY_URL:-}" ]]; then
     die "请求打包插件，但 $CONFIG_INI 不存在且未设置 VANGOGH_RELEASE_GATEWAY_URL；先准备配置或临时导出 VANGOGH_RELEASE_GATEWAY_URL=https://your-gateway 再加 --with-plugins"
   fi
-  # openclaw 端是 TS 源码包，构建必需 pnpm（^10.x），与前端 SPA 用的 npm 不互相替代
-  if ! command -v pnpm >/dev/null 2>&1; then
-    die "未找到 pnpm（openclaw 端打包必需，^10.x）。请先安装：npm install -g pnpm 或 https://pnpm.io/installation"
-  fi
-  log "打包客户端插件 / Skill 发布包（all，含 openclaw）"
+  log "打包客户端插件 / Skill 发布包（all）"
   bash "$REPO_ROOT/scripts/build_plugin_release.sh" all
 fi
 

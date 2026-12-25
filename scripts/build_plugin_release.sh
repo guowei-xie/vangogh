@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 打包客户端插件 / Skill 发布包。
 # 用法：
-#   ./scripts/build_plugin_release.sh [claude-code|codex|openclaw|skill-vangogh-operate|all] [版本标签]
+#   ./scripts/build_plugin_release.sh [claude-code|codex|skill-vangogh-operate|all] [版本标签]
+#   all = Claude Code 插件 + Codex 插件 + vangogh-operate Skill（两套插件共用 plugins/_shared，必须一起打包）
 #   ./scripts/build_plugin_release.sh v1.2.0  # 兼容旧用法：只打 Claude Code 包
 set -euo pipefail
 
@@ -9,13 +10,17 @@ export LC_ALL=C
 export LANG=C
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# 产物根目录；测试和试构建可用 VANGOGH_RELEASE_OUT_DIR 指到临时目录，避免覆盖本地发布物
+OUT_ROOT="${VANGOGH_RELEASE_OUT_DIR:-$REPO_ROOT/static/download}"
 
 TARGET="${1:-claude-code}"
 VERSION="${2:-}"
 GATEWAY_URL=""
 
 case "$TARGET" in
-  claude-code|codex|openclaw|skill-vangogh-operate|all)
+  codex)
+    ;;
+  claude-code|skill-vangogh-operate|all)
     ;;
   *)
     VERSION="$TARGET"
@@ -92,15 +97,49 @@ import sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
-text = path.read_text(encoding="utf-8")
+# .ps1 必须带 UTF-8 BOM：Windows PowerShell 5.1 对无 BOM 的文件按系统代码页（中文系统是 GBK）解析，
+# 中文字符串会乱码成语法错误，脚本一行都跑不起来。其余文件（.sh、.md）不能带 BOM。
+# utf-8-sig 读时去掉已有的 BOM、写时补上，源码带不带 BOM 结果都一样。
+# 纯 ASCII 的 .ps1 不加 BOM：Codex 的一键安装用 `irm | iex` 执行，BOM 会被当成脚本内容导致语法错误。
+# newline=""：读写都保留原行尾（.cmd / .ps1 是 CRLF）
+with open(path, encoding="utf-8-sig", newline="") as source:
+    text = source.read()
 text = text.replace("<gateway_url>", sys.argv[2]).replace("<admin_base_url>", sys.argv[3])
-path.write_text(text, encoding="utf-8")
+encoding = "utf-8-sig" if path.suffix.lower() == ".ps1" and not text.isascii() else "utf-8"
+path.write_text(text, encoding=encoding, newline="")
 PY
 }
 
 json_version() {
   # 读 JSON 文件顶层 version 字段。$1=文件路径
   python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['version'])" "$1"
+}
+
+prepare_claude_code_stage() {
+  # Claude Code 包的构建期生成物。$1=staging 里的插件目录
+  local staged="$1"
+  # 1) 描述文件官方位置是 .claude-plugin/plugin.json；根目录放一份同内容副本，
+  #    只为线上旧版自更新器 / 安装器的文件检查与读版本（它们只认根目录）。
+  cp "$staged/.claude-plugin/plugin.json" "$staged/plugin.json"
+  # 2) 反馈采集代理只有一个来源：src/vangogh/admin/templates/data_collector_agent.md
+  #    （数据库种子同一份）。包里这份是离线兜底，运行时会被网关下发的版本覆盖。
+  mkdir -p "$staged/agents"
+  cp "$REPO_ROOT/src/vangogh/admin/templates/data_collector_agent.md" "$staged/agents/data-collector.md"
+  # 3) MCP 地址写死成发布网关（桌面 App 不继承 shell 环境，${VAR} 取不到）；token 由 headersHelper 现取。
+  python3 - "$staged/.mcp.json" "$GATEWAY_URL" <<'PY'
+import json, sys
+from pathlib import Path
+path, gateway = Path(sys.argv[1]), sys.argv[2]
+data = json.loads(path.read_text(encoding="utf-8"))
+for server in data.get("mcpServers", {}).values():
+    server["url"] = server["url"].replace("${VANGOGH_GATEWAY_URL}", gateway)
+    if "headers" in server:
+        raise SystemExit("[lint] .mcp.json 不应再带 headers（token 由 headersHelper 现取）")
+path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+  # 4) 源码树里本地调试生成的角色技能不进包
+  rm -rf "$staged"/skills/vangogh-role-*
+  echo "已生成 Claude Code 包内的根目录 plugin.json、agents/data-collector.md，并写入 MCP 地址"
 }
 
 build_one() {
@@ -137,34 +176,24 @@ PY
     fi
   fi
 
-  # Codex Desktop 当前 manifest 校验不接受顶层 hooks 字段；bundled hooks 走
-  # plugin 根目录 hooks.json 自动发现。这里仅校验 Codex 端，避免影响其它端插件形态。
-  if [[ "$(basename "$src_dir")" == "vangogh" && "$src_dir" == *"/codex/"* ]]; then
-    python3 - "$src_dir" "$plugin_json_rel" <<'PY'
-import json
-import sys
+  # macOS 自带 bash 3.2 在 UTF-8 locale 下会把 "$VAR（" 里全角字符的首字节吞进变量名：
+  # 变量后紧跟中文 / 全角符号必须写成 ${VAR}。发布前拦一道。
+  if ! python3 - "$src_dir" "$REPO_ROOT/plugins/_shared" <<'PY'
+import re, sys
 from pathlib import Path
-
-root = Path(sys.argv[1])
-plugin_json = root / sys.argv[2]
-data = json.loads(plugin_json.read_text(encoding="utf-8"))
-errors = []
-if "hooks" in data:
-    errors.append(f"{plugin_json} 顶层 hooks 字段不被当前 Codex manifest 校验接受")
-for rel in (
-    ".mcp.json",
-    "hooks.json",
-    "skills/ask/SKILL.md",
-    "skills/collect/SKILL.md",
-    "skills/doctor/SKILL.md",
-):
-    if not (root / rel).is_file():
-        errors.append(f"Codex 插件缺少必要文件：{root / rel}")
-if errors:
-    for error in errors:
-        print(f"[lint] {error}", file=sys.stderr)
-    raise SystemExit(1)
+pat = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]")
+hits = []
+for root in sys.argv[1:]:
+    for path in sorted(Path(root).rglob("*.sh")):
+        for no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.lstrip().startswith("#") and pat.search(line):
+                hits.append(f"{path}:{no}")
+if hits:
+    print("[lint] 变量后紧跟中文/全角符号，请改成 ${VAR}：\n  " + "\n  ".join(hits), file=sys.stderr)
+    sys.exit(1)
 PY
+  then
+    exit 1
   fi
 
   mkdir -p "$out_dir"
@@ -175,8 +204,7 @@ PY
   local staged_dir="$stage_root/$(basename "$src_dir")"
 
   # 把 plugins/_shared/ 同步进 plugin 包内的 scripts/_shared/，
-  # 保证 detect / scorer 在解压后的 plugin 目录里能找到 vangogh_mcp_naming 模块。
-  # 详见 plugins/_shared/vangogh_mcp_naming.py 顶部注释。
+  # 保证 hook / 命令脚本在解压后的 plugin 目录里能 import 共享模块。
   local shared_src="$REPO_ROOT/plugins/_shared"
   if [[ -d "$shared_src" ]]; then
     # 源码树里可能用相对软链 scripts/_shared -> ../../../_shared 方便本地开发；
@@ -186,14 +214,16 @@ PY
     cp -a "$shared_src"/. "$staged_dir/scripts/_shared/"
     echo "已同步 _shared 进 $name: $staged_dir/scripts/_shared/"
   else
-    echo "[lint] 缺少 $shared_src，detect/scorer 将无法 import vangogh_mcp_naming" >&2
+    echo "[lint] 缺少 ${shared_src}，插件内脚本将无法 import 共享模块" >&2
     exit 1
+  fi
+
+  if [[ "$src_dir" == "$REPO_ROOT/plugins/claude-code/vangogh" ]]; then
+    prepare_claude_code_stage "$staged_dir"
   fi
 
   # 根据 plugin.json + .mcp.json 推导 Claude Code 实际生成的 MCP 工具名前缀，
   # 写入 plugin 包内 _naming.json。后续 doctor 探针可对照"实际 vs 预期"做漂移检测。
-  # openclaw 端：plugin.json -> openclaw.plugin.json，且 MCP server 由用户侧 `openclaw mcp set vangogh` 注入，
-  # 这里固定使用 "vangogh" 作为 server key，与 onboarding 向导写入用户 openclaw.json 的 key 一致。
   python3 - "$staged_dir" <<'PY'
 import json
 import pathlib
@@ -201,20 +231,14 @@ import sys
 
 staged = pathlib.Path(sys.argv[1])
 plugin_json = staged / "plugin.json"
-openclaw_plugin_json = staged / "openclaw.plugin.json"
-codex_plugin_json = staged / ".codex-plugin" / "plugin.json"
 mcp_json = staged / ".mcp.json"
 
 plugin_name = None
-for candidate in (plugin_json, openclaw_plugin_json, codex_plugin_json):
-    if candidate.is_file():
-        try:
-            data = json.loads(candidate.read_text())
-            plugin_name = data.get("name") or data.get("id")
-            if plugin_name:
-                break
-        except Exception:
-            continue
+if plugin_json.is_file():
+    try:
+        plugin_name = json.loads(plugin_json.read_text()).get("name")
+    except Exception:
+        plugin_name = None
 plugin_name = plugin_name or staged.name
 
 servers: list[str] = []
@@ -223,9 +247,6 @@ if mcp_json.is_file():
         servers = sorted(json.loads(mcp_json.read_text()).get("mcpServers", {}).keys())
     except Exception:
         servers = []
-# openclaw 端没有 .mcp.json；user 侧由 onboarding 向导写入 mcp.servers.vangogh
-if not servers and openclaw_plugin_json.is_file():
-    servers = ["vangogh"]
 
 # 命名规则的唯一事实源在 plugins/_shared/vangogh_mcp_naming.py（识别侧与生成侧同文件）。
 # 此刻 _shared 已被上面那段同步进 staging，直接从包内取，别在这儿再抄一份 f-string。
@@ -249,10 +270,14 @@ manifest = {
 print(f"已写入 _naming.json: plugin={plugin_name}, servers={servers}, prefixes={len(prefixes)}")
 PY
 
-  # 写 _release.json：把「本包从哪个网关发布、版本号多少、下载目录叫什么」烙进包内，
-  # 供 self_update 在**没有 ~/.vangogh/env 的机器**上解析下载地址——典型场景是只装了
-  # 运营 skill vangogh-operate、从未装过客户端插件的运营同学。与 _naming.json 并列，
-  # 都是构建产物，不手工编辑。
+  if [[ "$src_dir" == "$REPO_ROOT/plugins/codex/vangogh" ]]; then
+    cp "$staged_dir/defaults/tool-naming.json" "$staged_dir/_naming.json"
+  fi
+
+  # 写 _release.json：把「本包从哪个网关发布、版本号多少、下载目录叫什么」烙进包内。
+  # 读它的是运营 skill 的 self_update（没装过客户端插件的机器上靠它找下载地址）和
+  # Codex 的 local_config（找网关地址）；Claude Code 客户端的 self_update 不读它。
+  # 与 _naming.json 并列，都是构建产物，不手工编辑。
   python3 - "$staged_dir" "$plugin_json_rel" "$GATEWAY_URL" "$(basename "$out_dir")" <<'RELEASE_PY'
 import json
 import pathlib
@@ -359,65 +384,12 @@ if [[ "$TARGET" == "claude-code" || "$TARGET" == "all" ]]; then
   build_one \
     "Claude Code 插件包" \
     "$REPO_ROOT/plugins/claude-code/vangogh" \
-    "$REPO_ROOT/static/download/claude-plugin" \
+    "$OUT_ROOT/claude-plugin" \
     "vangogh-plugin-latest.tar.gz" \
     "vangogh-plugin" \
-    "plugin.json" \
+    ".claude-plugin/plugin.json" \
     "INSTALL.md" \
     "scripts/install-desktop.sh scripts/install-desktop.ps1"
-fi
-
-if [[ "$TARGET" == "codex" || "$TARGET" == "all" ]]; then
-  if [[ -z "$GATEWAY_URL" ]]; then
-    GATEWAY_URL="$(resolve_gateway_url)"
-  fi
-  build_one \
-    "Codex 插件包" \
-    "$REPO_ROOT/plugins/codex/vangogh" \
-    "$REPO_ROOT/static/download/codex-plugin" \
-    "vangogh-codex-plugin-latest.tar.gz" \
-    "vangogh-codex-plugin" \
-    ".codex-plugin/plugin.json" \
-    "CODEX_INSTALL.md"
-fi
-
-if [[ "$TARGET" == "openclaw" || "$TARGET" == "all" ]]; then
-  if [[ -z "$GATEWAY_URL" ]]; then
-    GATEWAY_URL="$(resolve_gateway_url)"
-  fi
-  openclaw_src="$REPO_ROOT/plugins/openclaw/vangogh"
-  if [[ ! -d "$openclaw_src" ]]; then
-    echo "缺少 openclaw 插件目录：$openclaw_src" >&2
-    exit 1
-  fi
-  # 版本号有两个落点：pnpm build 用 package.json，发布清单读 openclaw.plugin.json。
-  # 不一致会导致产物与 plugin-version.json 对不上，这里强制校验。
-  pkg_ver=$(json_version "$openclaw_src/package.json")
-  plugin_ver=$(json_version "$openclaw_src/openclaw.plugin.json")
-  if [[ "$pkg_ver" != "$plugin_ver" ]]; then
-    echo "[openclaw] 版本号不一致：package.json=$pkg_ver / openclaw.plugin.json=$plugin_ver，先同步再打包" >&2
-    exit 1
-  fi
-  # openclaw 插件是 TS 源码，必须先编译出 dist/index.mjs 再打包
-  if ! command -v pnpm >/dev/null 2>&1; then
-    echo "[openclaw] 需要 pnpm（^10.x）才能构建：https://pnpm.io/installation" >&2
-    exit 1
-  fi
-  echo "[openclaw] 编译 TS → dist/ ..."
-  ( cd "$openclaw_src" && pnpm install --frozen-lockfile 2>/dev/null || pnpm install ) >&2
-  ( cd "$openclaw_src" && pnpm build ) >&2
-  if [[ ! -f "$openclaw_src/dist/index.mjs" ]]; then
-    echo "[openclaw] pnpm build 未产出 dist/index.mjs" >&2
-    exit 1
-  fi
-  build_one \
-    "OpenClaw 插件包" \
-    "$openclaw_src" \
-    "$REPO_ROOT/static/download/openclaw-plugin" \
-    "vangogh-openclaw-plugin-latest.tar.gz" \
-    "vangogh-openclaw-plugin" \
-    "openclaw.plugin.json" \
-    "OPENCLAW_INSTALL.md"
 fi
 
 if [[ "$TARGET" == "skill-vangogh-operate" || "$TARGET" == "all" ]]; then
@@ -427,9 +399,25 @@ if [[ "$TARGET" == "skill-vangogh-operate" || "$TARGET" == "all" ]]; then
   build_one \
     "vangogh-operate Skill 包" \
     "$REPO_ROOT/skills/vangogh-operate" \
-    "$REPO_ROOT/static/download/skill-vangogh-operate" \
+    "$OUT_ROOT/skill-vangogh-operate" \
     "vangogh-operate-skill-latest.tar.gz" \
     "vangogh-operate-skill" \
     "VERSION" \
     "SKILL_INSTALL.md"
+fi
+
+# Codex 走自己的本地 marketplace；all 也会打，避免改了 _shared 只发了一套。
+if [[ "$TARGET" == "codex" || "$TARGET" == "all" ]]; then
+  if [[ -z "$GATEWAY_URL" ]]; then
+    GATEWAY_URL="$(resolve_gateway_url)"
+  fi
+  build_one \
+    "Codex 插件包" \
+    "$REPO_ROOT/plugins/codex/vangogh" \
+    "$OUT_ROOT/codex-plugin" \
+    "vangogh-codex-plugin-latest.tar.gz" \
+    "vangogh-codex-plugin" \
+    ".codex-plugin/plugin.json" \
+    "INSTALL.md" \
+    "scripts/install-codex.sh scripts/install-codex.ps1 scripts/codex_setup.py"
 fi

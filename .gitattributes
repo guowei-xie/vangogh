@@ -1,0 +1,2 @@
+# Windows 批处理必须是 CRLF 行尾（cmd.exe 对 LF 行尾的批处理有已知解析问题）
+*.cmd text eol=crlf

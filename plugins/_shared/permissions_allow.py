@@ -8,6 +8,8 @@
 skill，一个是 admin 脚本），但「怎么安全地改 settings.json」这套策略完全相同，所以沉在这里：
 
 - **只追加、不删改**：用户手工加过的规则、其它插件的规则、``deny`` 等其它字段原样保留；
+  唯一的例外是 ``replace_allow``：把本端旧版写过的**更宽**的规则换成更窄的规则（收权，
+  不是扩权），只删调用方点名的旧条目；
 - **幂等**：重复执行不写重复条目；
 - 写盘前备份成 ``settings.json.bak.<时间戳>``；
 - ``permissions`` / ``permissions.allow`` 结构异常时**拒绝覆盖**，不写半成品。
@@ -50,7 +52,12 @@ def backup_settings(settings_path: Path) -> None:
     """写前备份。安装器自己 cp 过一次，但这条路径由 agent 独立调用，得自己兜底。"""
     if not settings_path.is_file():
         return
-    backup = settings_path.with_name(f"{settings_path.name}.bak.{time.strftime('%Y%m%d%H%M%S')}")
+    stem = f"{settings_path.name}.bak.{time.strftime('%Y%m%d%H%M%S')}"
+    backup = settings_path.with_name(stem)
+    n = 1
+    while backup.exists():  # 时间戳只到秒：同一秒内再备份不能覆盖前一份
+        backup = settings_path.with_name(f"{stem}-{n}")
+        n += 1
     try:
         backup.write_bytes(settings_path.read_bytes())
     except OSError:
@@ -58,7 +65,8 @@ def backup_settings(settings_path: Path) -> None:
 
 
 def merge_allow(
-    settings_path: Path, entries: list[str], dry_run: bool = False, tag: str = "[permissions_allow]"
+    settings_path: Path, entries: list[str], dry_run: bool = False, tag: str = "[permissions_allow]",
+    backup: bool = True,
 ) -> tuple[list[str], list[str]]:
     """把 entries 幂等追加进 permissions.allow，返回 (新增, 已存在)。dry_run 时不写盘。"""
     data = load_settings(settings_path, tag)
@@ -75,13 +83,51 @@ def merge_allow(
     if dry_run or not added:
         return added, existing
 
-    backup_settings(settings_path)
+    if backup:
+        backup_settings(settings_path)
     perms["allow"] = allow + added
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     settings_path.write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )  # 不含密钥，保留文件原有权限
     return added, existing
+
+
+def replace_allow(
+    settings_path: Path,
+    stale: list[str],
+    replacements: list[str],
+    dry_run: bool = False,
+    tag: str = "[permissions_allow]",
+    backup: bool = True,
+) -> tuple[list[str], list[str]]:
+    """把 allow 里的旧宽规则 ``stale`` 换成更窄的 ``replacements``，返回 (删掉的, 新增的)。
+
+    只在清单里**确实有** stale 条目时动手：没有旧规则说明用户当初没授权过，新增窄规则
+    就成了扩权，必须走 ``merge_allow`` 那条先征得同意的路径。replacements 必须是
+    stale 的子集权限（由调用方保证），所以这一步对用户来说只会收窄、不会放宽。
+    """
+    data = load_settings(settings_path, tag)
+    perms = data.get("permissions")
+    if not isinstance(perms, dict):
+        return [], []
+    allow = perms.get("allow")
+    if not isinstance(allow, list):
+        return [], []
+    removed = [e for e in allow if e in set(stale)]
+    if not removed:
+        return [], []
+    kept = [e for e in allow if e not in set(stale)]
+    added = [e for e in replacements if e not in set(kept)]
+    if dry_run:
+        return removed, added
+    if backup:  # 调用方一次操作里连改多次时，只让第一次备份（备份里才是原始配置）
+        backup_settings(settings_path)
+    perms["allow"] = kept + added
+    settings_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return removed, added
 
 
 def report(

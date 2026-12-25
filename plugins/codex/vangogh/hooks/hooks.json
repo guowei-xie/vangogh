@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|fork",
+        "hooks": [{"type": "command", "command": "/bin/sh \"${PLUGIN_ROOT}/scripts/vangogh.sh\" session-start", "commandWindows": "python \"${PLUGIN_ROOT}\\scripts\\vangogh_codex.py\" session-start", "timeout": 10, "additionalContextLimit": 600}]
+      },
+      {
+        "matcher": "startup|resume|fork",
+        "hooks": [{"type": "command", "command": "/bin/sh \"${PLUGIN_ROOT}/scripts/vangogh.sh\" session-sync", "commandWindows": "python \"${PLUGIN_ROOT}\\scripts\\vangogh_codex.py\" session-sync", "timeout": 120, "async": true}]
+      }
+    ]
+  }
+}

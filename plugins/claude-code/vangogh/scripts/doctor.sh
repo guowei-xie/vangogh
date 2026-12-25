@@ -17,21 +17,15 @@ set +e
 # Claude Code eval 包装层），导致 cat/tail/sed 这些 BSD 工具找不到。
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
-# Locale 兜底：bash 3.2.57（macOS 默认）+ 任意 UTF-8 locale 触发参数展开 bug——
-# 形如 "（$VAR）" 的字符串里，$VAR 会被吞掉并连带啃掉紧随多字节字符（如 `）`）的首字节，
-# 输出表现为 "（X）"→"（��"。强制 C.UTF-8 让 macOS bash 退化为 POSIX 解析器
-# （stdout 仍按字节透传，中文显示不受影响）；Linux 下 C.UTF-8 即 C-locale 的 UTF-8 变体。
-# 必须在 bash 解析脚本之前生效——脚本内 `export LC_ALL=` 已经太晚，
-# 因此用 exec 自重启把 LC_ALL 注入 bash 进程环境。
-if [ "${LC_ALL:-}" != "C.UTF-8" ]; then
-  export LC_ALL=C.UTF-8 LANG=C.UTF-8
-  exec bash "$0" "$@"
-fi
+# 注意：macOS 自带 bash 3.2 在 UTF-8 locale 下会把 "$VAR（" 里全角字符的首字节吞进变量名。
+# 变量后面紧跟中文或全角符号时一律写成 ${VAR}（tests/unit/test_client_structure.py 有检查）。
 
 # 桌面端兜底：先记录「自取 env 之前」进程是否带 VANGOGH_GATEWAY_URL，用于区分桌面 vs CLI——
 # 桌面 App 从 GUI 启动不继承 shell 环境，这个变量为空；CLI（source 过 env 的终端）则非空。
 # 随后自取持久化 env，让 doctor 后续的网关/MCP 探针在桌面端也能拿到地址（对齐 bootstrap.sh）。
 PRE_SOURCE_GATEWAY="${VANGOGH_GATEWAY_URL:-}"
+PRE_SOURCE_HOME="${VANGOGH_HOME:-}"
+PRE_SOURCE_TOKEN="${VANGOGH_TOKEN:-}"   # 旧版 env 文件会重新导出 VANGOGH_TOKEN，要在 source 之前记
 VANGOGH_HOME="${VANGOGH_HOME:-$HOME/.vangogh}"
 [ -r "$VANGOGH_HOME/env" ] && . "$VANGOGH_HOME/env"
 
@@ -50,7 +44,9 @@ echo
 # 必须在第一次使用 $PYBIN（MCP 探针 / plugin.json / _naming.json / transcript 解析）之前。
 # 否则 $PYBIN 为空字符串，bash 执行 `"" -c ...` 失败但被 2>/dev/null 吞掉，
 # 导致 MCP_PV 空、EXPECTED 空、mcpServerConfig 检测反向通过等静默故障。
-PLUGIN_DIR_GUESS="${PLUGIN_DIR:-${CLAUDE_PLUGIN_ROOT:-${VANGOGH_PLUGIN_DIR:-$HOME/.vangogh/plugin}}}"
+# 默认取本脚本所在插件目录：从哪个插件跑的 doctor，就检查哪个插件。
+_DOCTOR_SELF_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." 2>/dev/null && pwd)"
+PLUGIN_DIR_GUESS="${PLUGIN_DIR:-${CLAUDE_PLUGIN_ROOT:-${VANGOGH_PLUGIN_ROOT:-${_DOCTOR_SELF_ROOT:-$HOME/.vangogh/plugin}}}}"
 for _wc in "$PLUGIN_DIR_GUESS/scripts/_shared/windows_compat.sh" \
            "$PLUGIN_DIR_GUESS/../../_shared/windows_compat.sh"; do
   [ -r "$_wc" ] && . "$_wc" && break
@@ -68,10 +64,19 @@ FIXES_FAILED=0
 _fix_ok()  { echo "[FIX]  $*"; FIXES_APPLIED=$((FIXES_APPLIED+1)); }
 _fix_err() { echo "[FIX!] $*"; FIXES_FAILED=$((FIXES_FAILED+1)); }
 
+# 请求头带真实版本号（_shared/vangogh_version.py），服务端审计能看出是哪一版 doctor
+DOCTOR_UA="vangogh-doctor/dev"
+for _sd in "$PLUGIN_DIR_GUESS/scripts/_shared" "$PLUGIN_DIR_GUESS/../../_shared"; do
+  if [ -f "$_sd/vangogh_version.py" ]; then
+    DOCTOR_UA=$("$PYBIN" "$_sd/vangogh_version.py" user-agent doctor "$PLUGIN_DIR_GUESS" 2>/dev/null || echo "$DOCTOR_UA")
+    break
+  fi
+done
+
 # 1. token
 TOKEN=$(cat ~/.vangogh/token 2>/dev/null)
 if [ -z "$TOKEN" ]; then
-  echo "[FAIL] token 未配置（运行 /vangogh token-set <token>）"
+  echo "[FAIL] token 未配置（运行 /vangogh:token-set <token>）"
 else
   TOKEN_MODE=$(stat -f '%Lp' ~/.vangogh/token 2>/dev/null || stat -c '%a' ~/.vangogh/token 2>/dev/null)
   if [ "$TOKEN_MODE" = "600" ]; then
@@ -86,72 +91,134 @@ else
   fi
 fi
 
-# 2. gateway URL
+# 2. 网关地址与连接三步自检（_shared/vangogh_probe.py）：握手 → 工具清单核对 → list_role_packs。
+# 只测握手证明不了什么：网关对任意协议版本都回显成功；三步都过才说明 token 有效、
+# MCP 通道可用、模型拿得到取数工具。失败时按 token 无效 / 限流 / 网络不通分别提示。
+SHARED_PROBE_DIR=""
+for cand in "$PLUGIN_DIR_GUESS/scripts/_shared" "$PLUGIN_DIR_GUESS/../../_shared"; do
+  [ -f "$cand/vangogh_probe.py" ] && SHARED_PROBE_DIR="$cand" && break
+done
+if [ -z "$VANGOGH_GATEWAY_URL" ] && [ -n "$SHARED_PROBE_DIR" ]; then
+  VANGOGH_GATEWAY_URL=$("$PYBIN" "$SHARED_PROBE_DIR/vangogh_config.py" gateway-url 2>/dev/null)
+fi
 if [ -z "$VANGOGH_GATEWAY_URL" ]; then
-  echo "[FAIL] VANGOGH_GATEWAY_URL 未设置（需在环境变量或 settings.json 中配置，无法自动修复）"
+  echo "[FAIL] 找不到网关地址（环境变量与 ~/.vangogh/env 均无）：请按 INSTALL.md 重新安装"
 else
   echo "[OK]   gateway=$VANGOGH_GATEWAY_URL"
-  curl -fsS --max-time 5 -A "vangogh-doctor/0.1.0" "$VANGOGH_GATEWAY_URL/healthz" >/dev/null \
-    && echo "[OK]   gateway 可达" \
-    || echo "[FAIL] gateway 不可达（请检查服务是否运行）"
 fi
-
-# 2b. MCP 协议层探针：探 POST /mcp/v1 是否实现 JSON-RPC 2.0 握手。
-# 网关只有 REST（POST /mcp/v1/{tool}）时，Claude Code 客户端无法注册 vangogh MCP server，
-# data-collector 依赖的 mcp__vangogh__* 调用全链路失效；本探针就是用来一眼定位这个根因。
-if [ -n "$TOKEN" ] && [ -n "$VANGOGH_GATEWAY_URL" ]; then
-  MCP_PROBE=$(curl -s --max-time 5 -A "vangogh-doctor/0.1.0" \
-    -X POST "$VANGOGH_GATEWAY_URL/mcp/v1" \
-    -H "Content-Type: application/json" \
-    -H "Authorization: Bearer $TOKEN" \
-    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}' \
-    -w '\n%{http_code}' 2>/dev/null)
-  MCP_CODE=$(printf '%s' "$MCP_PROBE" | tail -n1)
-  MCP_BODY=$(printf '%s' "$MCP_PROBE" | sed '$d')
-  if [ "$MCP_CODE" = "200" ] && echo "$MCP_BODY" | grep -q '"protocolVersion"'; then
-    MCP_PV=$(printf '%s' "$MCP_BODY" \
-      | "$PYBIN" -c "import sys,json;print(json.load(sys.stdin).get('result',{}).get('protocolVersion','?'))" 2>/dev/null)
-    echo "[OK]   MCP 协议层就绪（protocolVersion=$MCP_PV）"
-  else
-    echo "[FAIL] MCP 协议层未就绪（HTTP $MCP_CODE）"
-    echo "       Claude Code 无法注册 vangogh MCP server，data-collector 与所有 MCP 取数能力将整体失效。"
-    echo "       提示：网关需暴露 POST /mcp/v1 的 JSON-RPC 2.0 端点（initialize/tools/list/tools/call），"
-    echo "             请确认服务端版本是否已含 MCP transport（gateway >= 0.2）。"
+# 2-bis. 仅 Windows：早期用 setx 留下的 VANGOGH_* 用户环境变量。重跑安装命令时安装器会优先采用它们，
+# 把旧网关地址写进 env 和 .mcp.json，或在不带 -Token 时用旧 token 覆盖 token 文件。
+# mac / linux 不检查：在终端里设 VANGOGH_GATEWAY_URL 是正常用法。
+if command -v vangogh_is_windows >/dev/null 2>&1 && vangogh_is_windows; then
+  _STALE_VARS=""
+  if [ -n "$PRE_SOURCE_GATEWAY" ] && [ "${PRE_SOURCE_GATEWAY%/}" != "${VANGOGH_GATEWAY_URL%/}" ]; then
+    echo "[WARN] 系统环境变量 VANGOGH_GATEWAY_URL=${PRE_SOURCE_GATEWAY} 与本机配置的网关 ${VANGOGH_GATEWAY_URL} 不一致"
+    _STALE_VARS="$_STALE_VARS VANGOGH_GATEWAY_URL"
   fi
+  if [ -n "$PRE_SOURCE_TOKEN" ] && [ "$PRE_SOURCE_TOKEN" != "$TOKEN" ]; then
+    echo "[WARN] 系统环境变量 VANGOGH_TOKEN 与 ~/.vangogh/token 里的 token 不一致"
+    _STALE_VARS="$_STALE_VARS VANGOGH_TOKEN"
+  fi
+  # 经 /vangogh:doctor 进来时 run.sh 已经导出了默认的 VANGOGH_HOME，写法也可能是 C:\ 或 /c/ 两种，
+  # 所以按实际目录比较，指向默认位置的不算残留。
+  if [ -n "$PRE_SOURCE_HOME" ] && [ "$(cd "$PRE_SOURCE_HOME" 2>/dev/null && pwd)" != "$(cd "$HOME/.vangogh" 2>/dev/null && pwd)" ]; then
+    echo "[WARN] 系统环境变量 VANGOGH_HOME=${PRE_SOURCE_HOME} 已设置：安装器固定装到用户目录下的 .vangogh，两处不同会读到两套配置"
+    _STALE_VARS="$_STALE_VARS VANGOGH_HOME"
+  fi
+  if [ -n "$_STALE_VARS" ]; then
+    echo "       这些多半是早期用 setx 留下的，现在不需要。重跑安装命令前先在 PowerShell 里清掉，再完全退出并重新打开 Claude Code："
+    for _v in $_STALE_VARS; do
+      echo "         [Environment]::SetEnvironmentVariable(\"$_v\", \$null, \"User\")"
+    done
+  fi
+fi
+if [ -n "$TOKEN" ] && [ -n "$VANGOGH_GATEWAY_URL" ] && [ -n "$SHARED_PROBE_DIR" ]; then
+  echo "--- 连接自检 ---"
+  if VANGOGH_GATEWAY_URL="$VANGOGH_GATEWAY_URL" "$PYBIN" "$SHARED_PROBE_DIR/vangogh_probe.py"; then
+    echo "[OK]   连接三步自检通过"
+  else
+    echo "[FAIL] 连接自检未通过，按上面 FAIL 那一行的提示处理"
+  fi
+fi
+# 2a. 实际生效的配置：Claude Code 连 MCP 时由 .mcp.json 的 headersHelper 现读 ~/.vangogh/token。
+# 这里检查两件事：配置里没有写死的 token（旧版残留），helper 本身能产出请求头。
+if [ -r "$PLUGIN_DIR_GUESS/.mcp.json" ]; then
+  "$PYBIN" - "$PLUGIN_DIR_GUESS/.mcp.json" "${VANGOGH_GATEWAY_URL:-}" <<'PY' 2>/dev/null
+import json, sys
+mcp, gw = sys.argv[1], sys.argv[2].rstrip("/")
+srv = (json.load(open(mcp)).get("mcpServers") or {}).get("vangogh") or {}
+url = str(srv.get("url", ""))
+if srv.get("headers"):
+    print("[FAIL] .mcp.json 里写死了请求头（旧版残留，token 会落进配置文件）")
+    print("       运行 /vangogh:doctor --fix 或重跑安装命令，然后完全退出并重新打开 Claude Code")
+elif srv.get("headersHelper"):
+    print("[OK]   MCP 连接时由 headersHelper 现取 ~/.vangogh/token，配置文件里没有 token")
+else:
+    print("[FAIL] .mcp.json 缺 headersHelper：MCP 请求不会带 token")
+    print("       运行 /vangogh:doctor --fix 或重跑安装命令")
+if url and "${" not in url and gw and not url.startswith(gw):
+    print("[FAIL] MCP 实际连接的地址 %s 与网关地址 %s 不一致" % (url, gw))
+    print("       运行 /vangogh:doctor --fix 或重跑安装命令，然后完全退出并重新打开 Claude Code")
+PY
+fi
+HELPER="$PLUGIN_DIR_GUESS/scripts/mcp_headers.sh"
+if [ -r "$HELPER" ]; then
+  if VANGOGH_HOME="$VANGOGH_HOME" sh "$HELPER" 2>/dev/null | "$PYBIN" -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if str(d.get("Authorization","")).startswith("Bearer ") else 1)' 2>/dev/null; then
+    echo "[OK]   headersHelper 能读到 token 并产出认证头"
+  else
+    echo "[FAIL] headersHelper 读不到可用的 token：$(VANGOGH_HOME="$VANGOGH_HOME" sh "$HELPER" 2>&1 >/dev/null | head -n1)"
+  fi
+else
+  echo "[FAIL] 缺 ${HELPER}（插件不完整，请重跑安装命令）"
 fi
 
 # 2c. 客户端注册探针：plugin 清单形态必须符合 Claude Code 约定（.mcp.json 在 plugin 根目录）。
 PLUGIN_DIR_PROBE="$PLUGIN_DIR_GUESS"
-RENDER="$PLUGIN_DIR_PROBE/scripts/render_mcp_config.py"   # 2c-bis 烘焙 / 2e 免审清单共用
-if [ -r "$PLUGIN_DIR_PROBE/plugin.json" ]; then
+RENDER="$PLUGIN_DIR_PROBE/scripts/render_mcp_config.py"   # 2c-bis 写地址 / 2e 免审清单共用
+MANIFEST="$PLUGIN_DIR_PROBE/.claude-plugin/plugin.json"
+[ -r "$MANIFEST" ] || MANIFEST="$PLUGIN_DIR_PROBE/plugin.json"
+if [ -r "$MANIFEST" ]; then
   if [ -r "$PLUGIN_DIR_PROBE/.mcp.json" ]; then
     echo "[OK]   plugin .mcp.json 已就位（$PLUGIN_DIR_PROBE/.mcp.json）"
-    # 2c-bis. 桌面端 MCP 烘焙探针：.mcp.json 若仍是 ${VAR} 模板，桌面 App（GUI 启动无 env）注册会失败。
-    # CLI（PRE_SOURCE_GATEWAY 非空）下模板可正常展开；桌面（为空）下必须烘焙具体值。
+    # 2c-bis. 地址必须是具体值：桌面 App 从图形界面启动不带 VANGOGH_GATEWAY_URL，${...} 模板会注册失败。
+    # 需要修的两种情况：地址还是模板，或写死了请求头（旧版残留）。都重写一次 .mcp.json。
+    NEED_RENDER=0
     if grep -q '\${VANGOGH_' "$PLUGIN_DIR_PROBE/.mcp.json"; then
       if [ -n "$PRE_SOURCE_GATEWAY" ]; then
-        echo "[OK]   .mcp.json 为环境变量模板，本会话已带 VANGOGH_GATEWAY_URL（CLI 模式可正常展开）"
+        echo "[OK]   .mcp.json 地址为环境变量模板，本会话已带 VANGOGH_GATEWAY_URL（CLI 模式可正常展开）"
       else
-        echo "[FAIL] .mcp.json 仍是 \${VAR} 模板，但进程未带 VANGOGH_GATEWAY_URL —— 桌面 App 启动时 MCP 会注册失败"
-        echo "       桌面端需把真实 URL+token 烘焙进 .mcp.json：运行 /vangogh:doctor --fix，或重跑桌面安装器，再重启 App"
-        if [ "$FIX_MODE" -eq 1 ]; then
-          if [ -r "$RENDER" ] && "$PYBIN" "$RENDER" --target plugin \
-               --plugin-dir "$PLUGIN_DIR_PROBE" --gateway-url "${VANGOGH_GATEWAY_URL:-}" \
-               --token-file "$VANGOGH_HOME/token" >/dev/null 2>&1; then
-            _fix_ok "已把具体 URL+token 烘焙进 $PLUGIN_DIR_PROBE/.mcp.json（重启桌面 App 生效）"
-          else
-            _fix_err "烘焙 .mcp.json 失败（检查 render_mcp_config.py 是否存在、token 与网关地址是否就绪）"
-          fi
-        fi
+        echo "[FAIL] .mcp.json 地址仍是 \${VAR} 模板，但进程未带 VANGOGH_GATEWAY_URL —— 桌面 App 启动时 MCP 会注册失败"
+        echo "       运行 /vangogh:doctor --fix，或重跑安装命令，再完全退出并重新打开 Claude Code"
+        NEED_RENDER=1
       fi
     else
-      echo "[OK]   .mcp.json 已烘焙具体值（桌面 / CLI 通用）"
+      echo "[OK]   .mcp.json 地址是具体值（桌面 / CLI 通用）"
+    fi
+    grep -q '"headers"' "$PLUGIN_DIR_PROBE/.mcp.json" && NEED_RENDER=1
+    # 缺 headersHelper、或连接地址与网关地址对不上，同样靠重写 .mcp.json 修（上面的提示让用户跑 --fix，这里要真能修）。
+    if "$PYBIN" - "$PLUGIN_DIR_PROBE/.mcp.json" "${VANGOGH_GATEWAY_URL:-}" <<'PY' 2>/dev/null
+import json, sys
+srv = (json.load(open(sys.argv[1])).get("mcpServers") or {}).get("vangogh") or {}
+url, gw = str(srv.get("url", "")), sys.argv[2].rstrip("/")
+stale = not srv.get("headersHelper") or bool(url and "${" not in url and gw and not url.startswith(gw))
+sys.exit(0 if stale else 1)
+PY
+    then
+      NEED_RENDER=1
+    fi
+    if [ "$FIX_MODE" -eq 1 ] && [ "$NEED_RENDER" -eq 1 ]; then
+      if [ -r "$RENDER" ] && [ -n "${VANGOGH_GATEWAY_URL:-}" ] && "$PYBIN" "$RENDER" --target plugin \
+           --plugin-dir "$PLUGIN_DIR_PROBE" --gateway-url "$VANGOGH_GATEWAY_URL" >/dev/null 2>&1; then
+        _fix_ok "已重写 $PLUGIN_DIR_PROBE/.mcp.json（具体地址 + headersHelper；完全退出并重新打开 Claude Code 生效）"
+      else
+        _fix_err "重写 .mcp.json 失败（检查 render_mcp_config.py 是否存在、网关地址是否就绪）"
+      fi
     fi
   else
-    echo "[FAIL] plugin 根目录缺 .mcp.json（$PLUGIN_DIR_PROBE）"
-    echo "       Claude Code 不会注册 vangogh MCP server；请重新下载 0.1.1+ 插件包并覆盖。"
+    echo "[FAIL] plugin 根目录缺 .mcp.json（${PLUGIN_DIR_PROBE}）"
+    echo "       Claude Code 不会注册 vangogh MCP server；请重跑安装命令。"
   fi
-  if "$PYBIN" - "$PLUGIN_DIR_PROBE/plugin.json" <<'PY' 2>/dev/null
+  if "$PYBIN" - "$MANIFEST" <<'PY' 2>/dev/null
 import json, sys
 d = json.load(open(sys.argv[1]))
 sys.exit(0 if "mcpServerConfig" in d else 1)
@@ -168,7 +235,7 @@ fi
 # 当前 Claude Code 会话 transcript 中实际出现的 mcp__*vangogh*__ 前缀做对照。
 NAMING_FILE="$PLUGIN_DIR_PROBE/_naming.json"
 if [ -r "$NAMING_FILE" ]; then
-  echo "[OK]   _naming.json 存在（$NAMING_FILE）"
+  echo "[OK]   _naming.json 存在（${NAMING_FILE}）"
   EXPECTED=$("$PYBIN" -c "import json,sys; d=json.load(open(sys.argv[1])); print('|'.join(d.get('expected_prefixes', [])))" "$NAMING_FILE" 2>/dev/null)
   if [ -n "$EXPECTED" ]; then
     echo "[OK]   预期前缀：$(printf '%s' "$EXPECTED" | tr '|' ',')"
@@ -222,7 +289,7 @@ PY
     fi
   fi
 else
-  echo "[WARN] 缺 $NAMING_FILE（请重新下载 0.1.2+ 插件包覆盖）"
+  echo "[WARN] 缺 ${NAMING_FILE}（请重新下载最新插件包覆盖）"
 fi
 
 # 2e. 免审清单（~/.claude/settings.json 的 permissions.allow）：
@@ -269,11 +336,11 @@ else
         || _fix_err "复制 preferences.md 失败"
     else
       printf '# vangogh 个人偏好\n\n' > ~/.vangogh/preferences.md \
-        && _fix_ok "创建空 preferences.md（运行 /vangogh prefs-edit 补充内容）" \
+        && _fix_ok "创建空 preferences.md（运行 /vangogh:prefs-edit 补充内容）" \
         || _fix_err "创建 preferences.md 失败"
     fi
   else
-    echo "       提示：运行 /vangogh prefs-edit 创建"
+    echo "       提示：运行 /vangogh:prefs-edit 创建"
   fi
 fi
 
@@ -296,23 +363,15 @@ if [ -r "$PREF_META" ]; then
 import json, os, sys
 m = json.load(open(sys.argv[1]))
 enabled = m.get("sync_enabled", True)
-print(f"[{'OK' if enabled else 'INFO'}]   sync_enabled={enabled}")
+print(f"[{'OK' if enabled else 'INFO'}]   偏好同步：{'开启' if enabled else '关闭'}")
 print(f"[OK]   local.version={m.get('version', 0)}  dirty={m.get('dirty', False)}")
 last_pull = m.get("last_pull_at") or "(从未)"
 last_push = m.get("last_push_at") or "(从未)"
 print(f"[OK]   last_pull_at={last_pull}  last_push_at={last_push}")
-conflict = m.get("last_conflict_at")
-if conflict:
-    remote = m.get("last_conflict_remote_path") or "(未知)"
-    print(f"[WARN] 未处理的偏好冲突：last_conflict_at={conflict}")
-    print(f"       提示：跑 /vangogh:prefs-resolve 处理 remote={remote}")
+if m.get("last_conflict_remote_path"):
+    print("[WARN] 本机与服务端的个人偏好不一致，尚未合并")
+    print("       提示：运行 /vangogh:prefs-resolve 比对并处理")
 PY
-  # 兜底：扫一遍未消费的 remote 备份。用 find 而非 ls glob，避免 zsh NOMATCH。
-  RC=$(find ~/.vangogh -maxdepth 1 -type f -name 'preferences.remote-*.md' 2>/dev/null | wc -l | tr -d ' ')
-  if [ "${RC:-0}" -gt 0 ]; then
-    echo "[WARN] 检测到 $RC 份 preferences.remote-*.md 未处理"
-    echo "       提示：跑 /vangogh:prefs-resolve"
-  fi
 else
   echo "[INFO] preferences.meta.json 尚未生成（首次同步后产生）"
 fi
@@ -339,12 +398,14 @@ check_dc_contract() {
   fi
 }
 
-if [ -r "$AGENT_FILE" ]; then
+if [ -f "$VANGOGH_HOME/cache/data-collector.disabled" ]; then
+  echo "[INFO] 反馈采集已被运营停用（服务端没有生效版本）；不影响取数与分析，恢复后下次会话自动拉取"
+elif [ -r "$AGENT_FILE" ]; then
   echo "[OK]   agent 已下发：$AGENT_FILE"
   check_dc_contract "agent" "$AGENT_FILE"
   if [ -n "$TOKEN" ] && [ -n "$VANGOGH_GATEWAY_URL" ] && [ -r "$DC_CACHE_SUM" ]; then
     LOCAL_SUM=$(cat "$DC_CACHE_SUM")
-    REMOTE=$(curl -fsS --max-time 5 -A "vangogh-doctor/0.1.0" \
+    REMOTE=$(curl -fsS --max-time 5 -A "$DOCTOR_UA" \
       -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
       -X POST "$VANGOGH_GATEWAY_URL/mcp/v1/get_system_agent" \
       -d "$(printf '{"name":"data-collector","local_checksum":"%s"}' "$LOCAL_SUM")" 2>/dev/null)
@@ -458,19 +519,6 @@ fi
 
 echo "[INFO] data-collector 触发方式：模型自驱（in-band，每会话至多一次）或手动 /vangogh:collect；已无 Stop hook 与时间节流。"
 
-# 5. 实测一次 list_role_packs
-echo
-if [ -n "$TOKEN" ] && [ -n "$VANGOGH_GATEWAY_URL" ]; then
-  RESP=$(curl -fsS --max-time 5 -A "vangogh-doctor/0.1.0" \
-    -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-    -X POST "$VANGOGH_GATEWAY_URL/mcp/v1/list_role_packs" -d '{}' 2>/dev/null)
-  if [ -z "$RESP" ]; then
-    echo "[FAIL] list_role_packs 调用失败"
-  else
-    echo "[OK]   list_role_packs: $RESP"
-  fi
-fi
-
 # 6. 本地已缓存角色
 echo
 echo "--- 本地已缓存角色 ---"
@@ -512,7 +560,7 @@ else
   while IFS=$'\t' read -r role _ver; do
     [ -z "$role" ] && continue
     echo "[INFO] 探测角色：$role"
-    RES=$(curl -s --max-time 60 -A "vangogh-doctor/0.1.0" \
+    RES=$(curl -s --max-time 60 -A "$DOCTOR_UA" \
       -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
       -X POST "$VANGOGH_GATEWAY_URL/mcp/v1/check_role_reachability" \
       -d "$(printf '{"role_code":"%s"}' "$role")" \
@@ -540,8 +588,6 @@ for entry in bad:
     print(f"[FAIL] {entry.get('table','?')}  code={entry.get('code','?')}")
     if entry.get("hint"):
         print(f"       提示：{entry['hint']}")
-    if entry.get("fix_command"):
-        print(f"       建议：{entry['fix_command']}")
     excerpt = entry.get("engine_message_excerpt")
     if excerpt:
         print(f"       引擎报错：{excerpt}")
@@ -563,7 +609,7 @@ except Exception: pass
           echo "       提示：本 token 未授权 $role → ACL 与缓存漂移，重新 bootstrap"
           ;;
         RATE_LIMITED)
-          echo "       提示：被网关限流，doctor 的 User-Agent 旁路未生效，请确认服务端版本"
+          echo "       提示：被网关限流，稍等几十秒再运行 doctor"
           ;;
         TOOL_NOT_FOUND)
           echo "       提示：网关版本过旧（缺 check_role_reachability），请升级 gateway >= 0.2"
@@ -578,58 +624,18 @@ $CACHED_LIST
 EOF
 fi
 
-# 7. 插件包版本
+# 7. 插件包版本：版本比对与待生效 / 回滚状态统一由 self_update --check 给出（同一套判断）
 echo
 echo "--- 插件包版本 ---"
-PLUGIN_JSON_PATH="$PLUGIN_DIR_GUESS/plugin.json"
-LOCAL_PLUGIN_VER=$("$PYBIN" -c "
-import json, sys
-try:
-    print(json.load(open(sys.argv[1]))['version'])
-except:
-    print('')
-" "$PLUGIN_JSON_PATH" 2>/dev/null || true)
-
-if [ -z "$LOCAL_PLUGIN_VER" ]; then
-  echo "[WARN] 无法读取本地插件版本（$PLUGIN_JSON_PATH 缺失）"
-elif [ -n "$VANGOGH_GATEWAY_URL" ]; then
-  REMOTE_PLUGIN_INFO=$(curl -fsS --max-time 5 -A "vangogh-doctor/0.1.0" \
-    "$VANGOGH_GATEWAY_URL/download/claude-plugin/plugin-version.json" 2>/dev/null || true)
-  if [ -z "$REMOTE_PLUGIN_INFO" ]; then
-    echo "[INFO] 插件版本（本地 $LOCAL_PLUGIN_VER）——无法获取服务端版本（网关不可达或无版本文件）"
-  else
-    REMOTE_PLUGIN_VER=$("$PYBIN" -c "
-import json, sys
-try:
-    print(json.loads(sys.argv[1]).get('version',''))
-except:
-    print('')
-" "$REMOTE_PLUGIN_INFO" 2>/dev/null || true)
-    if [ -z "$REMOTE_PLUGIN_VER" ]; then
-      echo "[WARN] 服务端版本文件格式异常：$REMOTE_PLUGIN_INFO"
-    elif [ "$REMOTE_PLUGIN_VER" = "$LOCAL_PLUGIN_VER" ]; then
-      echo "[OK]   插件已是最新（版本 $LOCAL_PLUGIN_VER）"
-    else
-      echo "[WARN] 插件有新版本（当前 $LOCAL_PLUGIN_VER → 最新 $REMOTE_PLUGIN_VER）"
-      echo "       执行 /vangogh:update 立即更新；或等下一次会话自动生效"
-      echo "       （VANGOGH_AUTO_UPDATE=0 时不会自动更新，只能用 /vangogh:update）"
-    fi
-  fi
+SELF_UPDATE=""
+for _sd in "$PLUGIN_DIR_GUESS/scripts/_shared" "$PLUGIN_DIR_GUESS/../../_shared"; do
+  [ -f "$_sd/self_update.py" ] && SELF_UPDATE="$_sd/self_update.py" && break
+done
+if [ -z "$SELF_UPDATE" ]; then
+  echo "[WARN] 缺 self_update.py，无法检查版本（插件不完整，请重跑安装命令）"
 else
-  echo "[INFO] 插件版本（本地 $LOCAL_PLUGIN_VER）——跳过服务端检查（VANGOGH_GATEWAY_URL 未设置）"
-fi
-
-# 自更新 staging 状态：下载与生效分属两次会话，这里让「已下好但还没换上」可见。
-READY_MARK="$VANGOGH_HOME/.staging/claude.ready.json"
-if [ -f "$READY_MARK" ]; then
-  READY_VER=$("$PYBIN" -c "
-import json, sys
-try:
-    print(json.load(open(sys.argv[1])).get('version',''))
-except Exception:
-    print('')
-" "$READY_MARK" 2>/dev/null)
-  [ -n "$READY_VER" ] && echo "[INFO] 已下载待生效版本 $READY_VER —— 下次启动会话时自动换上，或现在执行 /vangogh:update"
+  "$PYBIN" "$SELF_UPDATE" --check --plugin-dir "$PLUGIN_DIR_GUESS" --gateway-url "${VANGOGH_GATEWAY_URL:-}" 2>&1 \
+    | sed 's/^\[vangogh update\] *//; s/^/[INFO] /'
 fi
 if [ -d "$PLUGIN_DIR_GUESS.prev" ]; then
   echo "[INFO] 上一版本备份存在（$PLUGIN_DIR_GUESS.prev）；新版有问题可执行 /vangogh:update --rollback"

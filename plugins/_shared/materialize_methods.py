@@ -7,15 +7,16 @@
     ├── run.py                  # plugins/_shared/vangogh_run_method.py 的副本
     ├── <method_id>.py.tpl      # script_example 原文
     ├── <method_id>.json        # {"params_schema": [...], "recommended_deps": "..."}
-    └── .manifest.sha256        # 当前 methods[] + run.py 的指纹，命中即整体 skip
+    └── .manifest.sha256        # 指纹：methods[] + run.py 的哈希，以及每个生成文件的哈希
+                                #   两者都对得上才 skip；生成文件被人改过 / 删过就重新生成
 
-CLI 形态：codex bootstrap.sh 调
+CLI 形态：
     python3 materialize_methods.py <cache_dir> <shared_dir>
 遍历 cache_dir/*.json，把每个 role 物化到 cache_dir/<role>/methods/。
 
-函数形态：claude-code session-start.sh 把 shared_dir 加进 sys.path 后
+函数形态：claude-code scripts/role_skills.py、codex roles.py 把 shared_dir 加进 sys.path 后
     from materialize_methods import materialize_role_methods
-按 project 范围的 skill 目录调用。
+按角色 skill 目录调用。
 """
 from __future__ import annotations
 
@@ -32,6 +33,9 @@ import shutil
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from vangogh_ids import filter_valid  # noqa: E402  # type: ignore
+
 
 def materialize_role_methods(
     methods_dir: Path,
@@ -43,7 +47,8 @@ def materialize_role_methods(
     pack_methods 为空列表 / None 时清空目录里残留脚本与 fingerprint，
     保留目录壳。
     """
-    pack_methods = pack_methods or []
+    # 方法 id 会拼进文件名：不合规的（含 / 或 .. 等）跳过，不让它写到目录外
+    pack_methods = filter_valid(pack_methods, "id", "方法编号")
     methods_dir.mkdir(parents=True, exist_ok=True)
     fingerprint_path = methods_dir / ".manifest.sha256"
 
@@ -53,11 +58,8 @@ def materialize_role_methods(
         return False
 
     fingerprint = _fingerprint(pack_methods, run_py_src)
-    try:
-        if fingerprint_path.read_text(encoding="utf-8").strip() == fingerprint:
-            return False
-    except FileNotFoundError:
-        pass
+    if _up_to_date(methods_dir, fingerprint_path, fingerprint):
+        return False
 
     valid_ids: set[str] = set()
     for m in pack_methods:
@@ -82,7 +84,42 @@ def materialize_role_methods(
     if run_py_src.is_file():
         shutil.copyfile(run_py_src, methods_dir / "run.py")
 
-    fingerprint_path.write_text(fingerprint, encoding="utf-8")
+    files = {
+        path.name: _sha(path)
+        for path in sorted(methods_dir.iterdir())
+        if path.is_file() and path.name != fingerprint_path.name
+    }
+    fingerprint_path.write_text(
+        json.dumps({"source": fingerprint, "files": files}, sort_keys=True), encoding="utf-8"
+    )
+    return True
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _up_to_date(methods_dir: Path, fingerprint_path: Path, fingerprint: str) -> bool:
+    """服务端内容没变、且每个生成文件都还是当初写下的样子，才算最新。
+
+    旧版指纹文件只有一行哈希，解析不了就当作过期，重新生成一次。
+    """
+    try:
+        saved = json.loads(fingerprint_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(saved, dict) or saved.get("source") != fingerprint:
+        return False
+    files = saved.get("files")
+    if not isinstance(files, dict) or not files:
+        return False
+    for name, digest in files.items():
+        path = methods_dir / name
+        try:
+            if _sha(path) != digest:
+                return False
+        except OSError:
+            return False
     return True
 
 
@@ -125,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, json.JSONDecodeError):
             continue
         role = pack.get("role")
-        if not role:
+        if not role or not filter_valid([{"id": role}], "id", "角色编码"):
             continue
         materialize_role_methods(
             cache_dir / role / "methods",

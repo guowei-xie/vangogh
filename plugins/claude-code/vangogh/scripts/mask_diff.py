@@ -31,10 +31,13 @@ except Exception:  # noqa: BLE001
 # (name, pattern, replacement)
 # 与 src/vangogh/common/masking.py:DEFAULT_RULES 严格一致
 DEFAULT_RULES: list[tuple[str, str, str]] = [
-    ("phone", r"1\d{10}", "***"),
+    # 身份证必须先于手机号：否则手机号规则先吃掉身份证中间的 11 位，只遮住一半。
+    # 数字类规则前后都要求不是数字/字母，避免把更长数字串或订单号的一段当成手机号。
+    ("idcard", r"(?<![0-9A-Za-z])[1-9]\d{16}[0-9Xx](?![0-9A-Za-z])", "***"),
+    # 允许带 +86 / 86 国家码前缀：否则 8613812345678 里的 1 前面是数字，整段漏遮。
+    ("phone", r"(?<![0-9A-Za-z])(?:\+?86[- ]?)?1\d{10}(?!\d)", "***"),
     ("email", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "***@***"),
     ("order", r"(?:ORD|TXN)\d{6,}", "***"),
-    ("idcard", r"[1-9]\d{16}[0-9Xx]", "***"),
     ("amount", r"(?:[¥￥$]\s*|金额[：:= ]*)\d{4,}(?:\.\d+)?|\d{4,}(?:\.\d+)?\s*元", "<amt>"),
 ]
 

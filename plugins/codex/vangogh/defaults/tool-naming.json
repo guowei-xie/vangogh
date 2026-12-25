@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "plugin_name": "vangogh",
+  "mcp_servers": ["vangogh"],
+  "expected_prefixes": ["mcp__vangogh__"],
+  "data_tools": ["run_query", "run_template_sql", "describe_table", "list_tables"],
+  "note": "Codex uses the runtime name observed in CLI and desktop-runtime transcripts."
+}

@@ -7,39 +7,23 @@ Claude Code 把 MCP 工具暴露给 Agent 时会给出带前缀的工具名。�
 * plugin 加载（``.mcp.json`` 位于 plugin 包内）：
   ``mcp__plugin_<plugin-name>_<server-name>__<tool>``
   例：``mcp__plugin_vangogh_vangogh__run_query``
-* 用户全局 ``.mcp.json`` 加载：
-  ``mcp__<server-name>__<tool>``
+* 用户级 / 项目级登记（``claude mcp add`` 写进 ``~/.claude.json``，或项目根的
+  ``.mcp.json``）：``mcp__<server-name>__<tool>``
   例：``mcp__vangogh__run_query``
 * 未来 schema 漂移：保持 ``vangogh`` 锚点 + bare tool 后缀的形态即可。
 
-任何依赖"识别本插件 MCP 工具"的脚本（detect / scorer / doctor 等）都必须
-通过本模块导出的工具来判定，禁止再在源码里写死前缀字面量。命名 schema
-有变化时，只需更新本模块即可，单元测试也通过 ``mcp_prefix`` 参数化 fixture
-对所有已知前缀做回归保障。
+生成侧 ``build_expected_prefixes`` 与识别正则 ``MCP_TOOL_NAME_RE`` 是同一条命名规则的
+两面，由 tests/unit/test_render_mcp_config.py 互相回归。命名 schema 有变化时只改本模块，
+禁止在别处写死前缀字面量。
+
+（原识别侧工具函数与 vangogh_mcp_naming.sh 只服务于 codex 端的 detect / scorer，
+2026-11-30 随 codex 端移除；需要时从 git 历史取回。）
 """
 
 from __future__ import annotations
 
 import re
 from typing import Iterable
-
-DATA_TOOLS: frozenset[str] = frozenset(
-    {
-        "run_query",
-        "run_template_sql",
-        "describe_table",
-        "list_tables",
-    }
-)
-
-# DATA_TOOLS 中真正会"取数"（产出业务行数据）的子集；describe_table / list_tables
-# 属于元数据探查，不算取数。data-collector 触发条件要求本轮至少出现过一次取数调用。
-QUERY_TOOLS: frozenset[str] = frozenset(
-    {
-        "run_query",
-        "run_template_sql",
-    }
-)
 
 # 锚定 ``vangogh`` 字面量，允许前后存在可选的 ``plugin_<plugin-name>_`` 片段。
 # 末尾的 bare tool 必须是 snake_case 标识符，避免误吞 ``mcp__plugin_...vangogh__``
@@ -67,27 +51,3 @@ def build_expected_prefixes(plugin_name: str, servers: Iterable[str]) -> list[st
         prefixes.append(f"mcp__plugin_{plugin_name}_{srv}__")  # 作为 plugin 加载
         prefixes.append(f"mcp__{srv}__")                       # 用户全局 .mcp.json 加载
     return prefixes
-
-
-def parse_vangogh_tool(name: object) -> str | None:
-    """Return bare tool name (e.g. ``run_query``) when ``name`` is an vangogh
-    MCP tool reference, else ``None``."""
-    if not isinstance(name, str):
-        return None
-    m = MCP_TOOL_NAME_RE.match(name)
-    return m.group("tool") if m else None
-
-
-def is_vangogh_data_tool(name: object) -> bool:
-    """True iff ``name`` resolves to a known data tool in ``DATA_TOOLS``."""
-    return parse_vangogh_tool(name) in DATA_TOOLS
-
-
-def iter_vangogh_tool_matches(text: str) -> Iterable[str]:
-    """在自由文本里抽取所有 vangogh MCP 工具引用，返回 bare tool 名。
-
-    用于 transcript 行不可 JSON 解析时的 fallback 文本扫描。"""
-    if not isinstance(text, str):
-        return
-    for m in MCP_TOOL_NAME_RE.finditer(text):
-        yield m.group("tool")

@@ -1,34 +1,18 @@
 ---
-description: 用 $EDITOR 打开本地个人偏好文件
-allowed-tools: Bash
+description: 查看并修改个人偏好（由 Claude 按你的描述改写，自动同步到服务端）
+argument-hint: [想怎么改]
+allowed-tools: Bash(bash "${CLAUDE_PLUGIN_ROOT}/scripts/commands/run.sh":*), Bash(python3 *sync_pref.py set*)
 ---
 
-```bash
-!mkdir -p ~/.vangogh
-F=~/.vangogh/preferences.md
-if [ ! -f "$F" ]; then
-  PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-${VANGOGH_PLUGIN_DIR:-$HOME/.vangogh/plugin}}"
-  DEFAULT_PREFS="$PLUGIN_ROOT/defaults/preferences.md"
-  if [ -r "$DEFAULT_PREFS" ]; then
-    cp "$DEFAULT_PREFS" "$F"
-  else
-    cat > "$F" <<'EOF'
-# 我的使用偏好
+!`bash "${CLAUDE_PLUGIN_ROOT}/scripts/commands/run.sh" prefs-edit`
 
-## 默认口径
-- 例：「新用户」按"注册当天首单完成"
+用户的要求：$ARGUMENTS
 
-## 常用维度
-- 例：渠道分析默认按 source_id
+上面是当前偏好的全文和字数。
 
-## 我的提问习惯
-- 例：我喜欢先看趋势再看明细
-
-## 不要做的事
-- 例：不要主动给结论建议，我自己判断
-EOF
-  fi
-  chmod 600 "$F"
-fi
-${EDITOR:-vi} "$F"
-```
+1. 用户没说怎么改：先简要复述现有偏好，问用户想增加、修改或删除哪些。
+2. 按用户的意思改写全文：保持简洁、去掉示例行（以「例：」开头的）和重复内容，总长不超过 1000 字。
+3. 把改写后的全文给用户看一眼，确认后通过 stdin 传给
+   `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/_shared/sync_pref.py" set`
+   写入。脚本会留一份旧版备份并推送到服务端。
+4. 输出提示超出字数，就继续精简后再写。
