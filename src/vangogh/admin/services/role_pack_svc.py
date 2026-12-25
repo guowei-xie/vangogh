@@ -166,7 +166,7 @@ def _assert_acl_leaves_columns(
 ) -> None:
     """禁列不得覆盖一张表的全部列。
 
-    网关的受限表重写会生成 ``SELECT * EXCLUDE (禁列...)``，排掉所有列时 DuckDB 报
+    网关的受限表重写会把受限表展开成裁掉禁列后的列清单（DuckDB 方言源用 ``* EXCLUDE``），排掉所有列时引擎报
     ``SELECT list is empty``——该角色对这张表的任何查询都会失败，且错误信息与权限
     毫无关系，排查起来会很久。这种配置的真实意图是"不授权这张表"，在 compose 期
     直接拦下并把话说明白。

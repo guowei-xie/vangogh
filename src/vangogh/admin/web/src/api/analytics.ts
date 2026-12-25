@@ -118,6 +118,7 @@ export interface AnalystPoint {
 }
 
 export interface TopAnalyst {
+  token_hash: string | null
   token_hash_prefix: string | null
   user_label: string
   calls: number

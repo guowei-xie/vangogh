@@ -1,4 +1,5 @@
 <template>
+  <ScopedRolePackAlert noun="信息" />
   <div class="page-toolbar">
     <div class="page-toolbar__title">
       <span class="page-toolbar__title-text">角色包总览</span>
@@ -8,14 +9,14 @@
     <div class="page-toolbar__actions">
       <el-button @click="load">刷新</el-button>
       <el-button
-        v-if="!archived"
+        v-if="!archived && !scoped"
         plain
         @click="$router.push('/role-packs/archived')"
       >
         归档 {{ archivedCount > 0 ? `(${archivedCount})` : '' }}
       </el-button>
       <el-button v-else plain @click="$router.push('/role-packs')">返回在用</el-button>
-      <el-button v-if="!archived" type="primary" @click="openCreate">
+      <el-button v-if="!archived && !scoped" type="primary" @click="openCreate">
         新建角色包
       </el-button>
     </div>
@@ -68,14 +69,14 @@
           详情/版本
         </el-button>
         <el-button
-          v-if="!archived && row.status !== 'archived'"
+          v-if="!archived && !scoped && row.status !== 'archived'"
           link
           type="danger"
           @click="onDelete(row)"
         >
           删除
         </el-button>
-        <el-button v-if="archived" link type="primary" @click="onRestore(row)">
+        <el-button v-if="archived && !scoped" link type="primary" @click="onRestore(row)">
           恢复
         </el-button>
       </template>
@@ -107,9 +108,11 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { rolePacksApi, type RolePackListItem } from '../../api/rolePacks'
+import ScopedRolePackAlert from '../../components/ScopedRolePackAlert.vue'
+import { useAuthStore } from '../../stores/auth'
 import StatusTag from '../../components/StatusTag.vue'
 import { categoryLabel, staleLabel } from '../../utils/enums'
 import {
@@ -125,6 +128,8 @@ const createOpen = ref(false)
 const newPack = reactive({ code: '', name: '', description: '' })
 // 仅在 active 视图展示"归档 (N) →"角标；archived 视图无需双查。
 const archivedCount = ref(0)
+// 角色运营只见本角色包，且不能新建 / 归档 / 恢复角色包：相关入口不展示。
+const scoped = computed(() => useAuthStore().scopedRolePack !== null)
 
 async function load() {
   loading.value = true

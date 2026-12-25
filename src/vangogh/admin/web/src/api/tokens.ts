@@ -7,6 +7,13 @@ export interface CreateTokenReq {
   expires_in_days?: number | null
 }
 
+export interface TokenInstallChannel {
+  channel: string
+  label: string
+  /** null = 未配 gateway_url 或该渠道安装说明尚未构建 */
+  install_doc_url: string | null
+}
+
 export interface CreateTokenResp {
   token: string | null
   token_id: number
@@ -14,6 +21,7 @@ export interface CreateTokenResp {
   expires_at: string | null
   role_pack_codes: string[]
   new_token: boolean
+  install_channels: TokenInstallChannel[]
 }
 
 export interface TokenListItem {
@@ -73,7 +81,12 @@ export const tokensApi = {
       .then((r) => r.data),
   regenerate: (id: number) =>
     client
-      .post<{ token: string; token_id: number; user_label: string }>(`/tokens/${id}/regenerate`)
+      .post<{
+        token: string
+        token_id: number
+        user_label: string
+        install_channels: TokenInstallChannel[]
+      }>(`/tokens/${id}/regenerate`)
       .then((r) => r.data),
   updateExpires: (id: number, expiresAt: string | null) =>
     client

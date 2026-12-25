@@ -487,6 +487,8 @@ async def _top_users(
         calls = int(r.calls or 0)
         out.append(
             {
+                # 完整哈希用于下钻到审计中心的调用明细（审计页本来就展示它）
+                "token_hash": r.token_hash,
                 "token_hash_prefix": r.token_hash[:8] if r.token_hash else None,
                 "user_label": label or "(已删除 token)",
                 "calls": calls,

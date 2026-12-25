@@ -27,9 +27,15 @@ async def list_change_proposals(
     status: str | None = Query(default=None),
     target_kind: str | None = Query(default=None),
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _CP_READ,
+    principal: AdminPrincipal = _CP_READ,
 ):
-    return await change_proposal_svc.list_proposals(session, status, target_kind)
+    return await change_proposal_svc.list_proposals(
+        session,
+        status,
+        target_kind,
+        scope_role_pack_id=principal.scoped_role_pack_id,
+        viewer=principal.username,
+    )
 
 
 @router.post("")
@@ -56,9 +62,14 @@ async def create_change_proposal(
 async def get_change_proposal(
     id: int,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _CP_READ,
+    principal: AdminPrincipal = _CP_READ,
 ):
-    return await change_proposal_svc.get_proposal(session, id)
+    return await change_proposal_svc.get_proposal(
+        session,
+        id,
+        scope_role_pack_id=principal.scoped_role_pack_id,
+        viewer=principal.username,
+    )
 
 
 @router.post("/{id}/revisions")

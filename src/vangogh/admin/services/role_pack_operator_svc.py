@@ -1,7 +1,8 @@
 """角色包 ↔ 后台运营 1:1 绑定服务。
 
-被绑定的运营在后台仅可审批本角色包的反馈/素材（数据域见 admin/auth.py 的
-AdminPrincipal.scoped_role_pack_id）。绑定时自动挂载内置「角色运营」后台角色
+被绑定的运营在后台仅可维护本角色包：审批反馈/素材、审核并 apply 提案、组装版本并发布
+（数据域见 admin/auth.py 的 AdminPrincipal.scoped_role_pack_id，写与读的收敛规则见
+admin/services/scope_svc.py）。绑定时自动挂载内置「角色运营」后台角色
 （get-or-create + 权限码全量对齐常量集合），解绑时自动卸载——1:1 语义下解绑即
 「无其他绑定」，可直接移除；用户手动另挂的其它后台角色不受影响。
 """
@@ -43,7 +44,10 @@ async def ensure_builtin_role(session: AsyncSession) -> AdminRole:
         role = AdminRole(
             code=BUILTIN_OPERATOR_ROLE_CODE,
             name=BUILTIN_OPERATOR_ROLE_NAME,
-            description="内置角色：由角色包绑定运营时自动挂载，仅限本角色包的反馈池/素材池审批。",
+            description=(
+                "内置角色：由角色包绑定运营时自动挂载，仅限本角色包——反馈池/素材池审批、"
+                "提案审核与 apply、组装版本并发布。"
+            ),
             created_by="system",
         )
         session.add(role)

@@ -1,4 +1,4 @@
-"""Token 业务逻辑。PRD §6 & §10.1。"""
+"""Token 业务逻辑。 & §10.1。"""
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta

@@ -145,30 +145,15 @@
     />
   </div>
 
-  <el-dialog
-    v-model="regenOpen"
+  <TokenSecretDialog
+    :model-value="regenOpen"
     title="新 Token 明文（仅展示一次）"
-    width="540"
-    :close-on-click-modal="false"
-    :show-close="false"
-  >
-    <el-alert
-      title="此 token 只显示一次，关闭后无法找回。请妥善保管。"
-      type="warning"
-      :closable="false"
-      style="margin-bottom: 12px"
-    />
-    <div class="json-block" style="word-break: break-all; font-family: monospace; background: #f5f7fa; padding: 12px; border-radius: 4px">
-      {{ regenToken }}
-    </div>
-    <div style="margin-top: 12px; color: #909399; font-size: 12px">
-      token_id = {{ regenRow?.id }} ｜ user_label = {{ regenRow?.user_label }}
-    </div>
-    <template #footer>
-      <el-button @click="copyRegenToken">复制</el-button>
-      <el-button type="primary" @click="regenOpen = false">我已保存</el-button>
-    </template>
-  </el-dialog>
+    :token="regenToken"
+    :token-id="regenRow?.id"
+    :user-label="regenRow?.user_label ?? ''"
+    :install-channels="regenChannels"
+    @saved="regenOpen = false"
+  />
 
   <el-dialog
     v-model="expiresOpen"
@@ -248,9 +233,9 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Search } from '@element-plus/icons-vue'
-import { tokensApi, type TokenListItem } from '../../api/tokens'
+import { tokensApi, type TokenInstallChannel, type TokenListItem } from '../../api/tokens'
 import { rolePacksApi, type RolePackListItem } from '../../api/rolePacks'
-import { copyText } from '../../utils/clipboard'
+import TokenSecretDialog from './TokenSecretDialog.vue'
 import StatusTag from '../../components/StatusTag.vue'
 import { formatDateTime, daysUntil } from '../../utils/format'
 import { confirmDanger } from '../../utils/confirmDanger'
@@ -285,6 +270,7 @@ watch([statusFilter, expiringFilter], resetToFirstPage)
 const regenOpen = ref(false)
 const regenToken = ref('')
 const regenRow = ref<TokenListItem | null>(null)
+const regenChannels = ref<TokenInstallChannel[]>([])
 
 const bindOpen = ref(false)
 const bindRow = ref<TokenListItem | null>(null)
@@ -359,19 +345,10 @@ async function onRegenerateClick(row: TokenListItem) {
     const res = await tokensApi.regenerate(row.id)
     regenRow.value = row
     regenToken.value = res.token
+    regenChannels.value = res.install_channels ?? []
     regenOpen.value = true
   } catch {
     // 拦截器已 toast
-  }
-}
-
-async function copyRegenToken() {
-  if (!regenToken.value) return
-  try {
-    await copyText(regenToken.value)
-    ElMessage.success('已复制到剪贴板')
-  } catch {
-    ElMessage.error('复制失败，请手动选中文本复制')
   }
 }
 

@@ -1,6 +1,6 @@
 <template>
   <el-page-header @back="$router.push('/role-packs')" content="角色包详情">
-    <template #extra>
+    <template v-if="!scoped" #extra>
       <el-button
         v-if="detail?.status === 'archived'"
         type="primary"
@@ -48,12 +48,12 @@
           绑定运营
           <el-tooltip
             placement="top"
-            content="角色包与后台运营一对一绑定；被绑定的运营在后台仅可审批本角色包的反馈与素材"
+            content="角色包与后台运营一对一绑定；被绑定的运营在后台仅可维护本角色包：审批反馈与素材、审核提案、组装版本并发布"
           >
             <el-icon style="margin-left: 4px; color: #909399"><InfoFilled /></el-icon>
           </el-tooltip>
         </span>
-        <div v-if="canWriteRp">
+        <div v-if="canWriteRp && !scoped">
           <el-button size="small" type="primary" @click="openBindDialog">
             {{ operator?.bound ? '换绑' : '绑定运营' }}
           </el-button>
@@ -92,7 +92,7 @@
     <el-alert
       type="info"
       :closable="false"
-      title="一个账号只能绑定一个角色包；绑定后自动挂载内置「角色运营」后台角色，仅可审批本角色包的反馈与素材。"
+      title="一个账号只能绑定一个角色包；绑定后自动挂载内置「角色运营」后台角色，仅可维护本角色包（反馈与素材审批、提案审核、组装版本并发布）。"
       style="margin-bottom: 12px"
     />
     <el-select
@@ -145,7 +145,8 @@
     </el-table-column>
     <el-table-column label="指派人数" width="110" align="center">
       <template #default="{ row }">
-        <el-button link type="primary" @click="openPin(row.version)">
+        <span v-if="scoped">{{ row.pinned_count }} 人</span>
+        <el-button v-else link type="primary" @click="openPin(row.version)">
           {{ row.pinned_count }} 人
         </el-button>
       </template>
@@ -181,7 +182,7 @@
     <el-table-column label="操作" width="320" fixed="right">
       <template #default="{ row }">
         <el-button link type="info" @click="openManifest(row.version)">查看配置</el-button>
-        <el-button link type="primary" @click="openPin(row.version)">指派用户</el-button>
+        <el-button v-if="!scoped" link type="primary" @click="openPin(row.version)">指派用户</el-button>
         <el-button
           v-if="row.status !== 'released'"
           link
@@ -191,7 +192,7 @@
           设为发布中
         </el-button>
         <el-button
-          v-else
+          v-else-if="!scoped"
           link
           type="warning"
           @click="onUnreleaseClick(row.version, row.pinned_count ?? 0)"
@@ -427,6 +428,14 @@
           </div>
         </el-form-item>
         <el-form-item label="table_acl">
+          <el-alert
+            v-if="scoped"
+            type="info"
+            :closable="false"
+            show-icon
+            title="角色运营只能在当前发布版本的表范围内调整：不能新增表、放开禁查列或改行过滤；需要扩大范围请移交全量视角运营。"
+            style="margin-bottom: 8px"
+          />
           <TableAclEditor v-model="editForm.tableAcl" />
         </el-form-item>
         <el-form-item label="change_summary">
@@ -554,6 +563,9 @@ const busy = ref(false)
 
 // —— 绑定运营（角色包 ↔ 后台账号 1:1）——
 const canWriteRp = computed(() => auth.hasPerm('role_packs.write'))
+// 角色运营（账号绑定了角色包）：只保留组装版本 / 保存草稿 / 设为发布中，其余写入口隐藏。
+// 服务端以 scope_svc.OPERATOR_ROLE_PACK_ACTIONS 为准，这里只是不把点了必 403 的按钮摆出来。
+const scoped = computed(() => auth.scopedRolePack !== null)
 const operator = ref<RolePackOperatorInfo | null>(null)
 const operatorLoading = ref(false)
 const bindOpen = ref(false)

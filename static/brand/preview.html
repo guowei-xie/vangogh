@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>vangogh 品牌图标预览</title>
+<style>
+  body { margin: 0; font-family: -apple-system, 'PingFang SC', sans-serif; }
+  .row { display: flex; gap: 32px; align-items: center; flex-wrap: wrap; padding: 24px 32px; }
+  .light { background: #ffffff; color: #475569; }
+  .gray { background: #f1f5f9; color: #475569; }
+  .dark { background: #1a1d24; color: #b8c0cc; }
+  .night { background: #14317f; color: #fff; }
+  figure { margin: 0; display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 12px; }
+  img.px { image-rendering: pixelated; }
+  h2 { margin: 0; padding: 16px 32px 0; font-size: 14px; }
+</style>
+</head>
+<body>
+  <h2 class="light">图形标 · 浅底（mark.svg / 小尺寸 mark-favicon.svg）</h2>
+  <div class="row light">
+    <figure><img src="mark.svg" width="160" /><span>160</span></figure>
+    <figure><img src="mark.svg" width="64" /><span>64</span></figure>
+    <figure><img src="png/mark-32.png" width="32" /><span>32</span></figure>
+    <figure><img src="png/mark-16.png" width="16" /><span>16</span></figure>
+    <figure><img class="px" src="png/mark-16.png" width="64" /><span>16 放大×4</span></figure>
+    <figure><img class="px" src="png/mark-32.png" width="64" /><span>32 放大×2</span></figure>
+  </div>
+  <h2 class="dark">图形标 · 深底（mark-dark.svg）</h2>
+  <div class="row dark">
+    <figure><img src="mark-dark.svg" width="160" /><span>160</span></figure>
+    <figure><img src="mark-dark.svg" width="64" /><span>64</span></figure>
+    <figure><img src="mark-dark.svg" width="32" /><span>32</span></figure>
+  </div>
+  <h2 class="gray">应用图标（app-icon.svg）</h2>
+  <div class="row gray">
+    <figure><img src="app-icon.svg" width="180" /><span>180</span></figure>
+    <figure><img src="png/app-icon-64.png" width="64" /><span>64</span></figure>
+    <figure><img src="png/app-icon-32.png" width="32" /><span>32</span></figure>
+    <figure><img src="png/app-icon-16.png" width="16" /><span>16</span></figure>
+  </div>
+  <h2 class="light">横版字标</h2>
+  <div class="row light">
+    <figure><img src="logo-horizontal.svg" width="420" /><span>logo-horizontal.svg</span></figure>
+    <figure><img src="logo-horizontal.svg" width="180" /><span>180 宽</span></figure>
+  </div>
+  <div class="row dark">
+    <figure><img src="logo-horizontal-dark.svg" width="420" /><span>logo-horizontal-dark.svg</span></figure>
+    <figure><img src="logo-horizontal-dark.svg" width="180" /><span>180 宽</span></figure>
+  </div>
+  <div class="row night">
+    <figure><img src="logo-horizontal-dark.svg" width="420" /><span>深夜蓝底</span></figure>
+    <figure><img src="mark-dark.svg" width="64" /><span>mark-dark</span></figure>
+  </div>
+</body>
+</html>

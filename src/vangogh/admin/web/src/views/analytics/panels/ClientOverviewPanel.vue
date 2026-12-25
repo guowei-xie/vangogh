@@ -49,7 +49,19 @@
           </template>
           <el-table :data="tools?.ranking ?? []" size="small" max-height="300">
             <el-table-column prop="tool" label="工具" min-width="150" />
-            <el-table-column prop="calls" label="调用" width="80" align="right" />
+            <el-table-column label="调用" width="80" align="right">
+              <template #default="{ row }">
+                <router-link
+                  v-if="drill"
+                  class="drill-link"
+                  :to="auditLink({ ...drill, tool: row.tool })"
+                  title="查看该工具在当前时间窗内的调用明细"
+                >
+                  {{ row.calls }}
+                </router-link>
+                <span v-else>{{ row.calls }}</span>
+              </template>
+            </el-table-column>
             <el-table-column label="成功率" width="86" align="right">
               <template #default="{ row }">{{ formatPct(row.ok_rate) }}</template>
             </el-table-column>
@@ -78,6 +90,7 @@ import StatCards, { type StatItem } from '../../../components/StatCards.vue'
 import { sectionStateOf, type PanelState } from '../../../composables/usePanelState'
 import { exportCsv } from '../../../composables/useListView'
 import { baseAxisOption, percentAxis, valueAxis } from '../../../utils/chartTheme'
+import { auditLink, type AuditDrill } from '../../../utils/auditLink'
 import { formatMs, formatNum, formatPct } from '../../../utils/format'
 
 const props = defineProps<{
@@ -85,6 +98,7 @@ const props = defineProps<{
   tools: ClientToolsResp | null
   state: PanelState
   toolsState: PanelState
+  drill: AuditDrill | null
 }>()
 
 defineEmits<{ retry: [] }>()
@@ -94,6 +108,7 @@ const seriesState = computed(() => sectionStateOf(props.overview, props.state, '
 
 const cards = computed<StatItem[]>(() => {
   const s = props.overview?.summary
+  const drill = props.drill
   const c = props.overview?.compare
   if (!s) return []
   return [
@@ -102,6 +117,7 @@ const cards = computed<StatItem[]>(() => {
       value: formatNum(s.calls),
       delta: c?.calls_delta_pct ?? null,
       sub: `上期 ${formatNum(c?.previous.calls)}`,
+      ...(drill ? { to: auditLink(drill) } : {}),
     },
     {
       label: '活跃分析师',
@@ -114,6 +130,9 @@ const cards = computed<StatItem[]>(() => {
       label: '成功率',
       value: formatPct(s.ok_rate),
       sub: `失败 ${formatNum(s.calls - s.ok_calls)} 次`,
+      ...(drill && s.calls - s.ok_calls > 0
+        ? { to: auditLink({ ...drill, ok: false }), linkText: '查看失败调用' }
+        : {}),
     },
     {
       label: '平均耗时',
@@ -125,6 +144,9 @@ const cards = computed<StatItem[]>(() => {
       value: formatNum(s.slow_calls),
       hint: '单次耗时超过 5s 的调用数',
       sub: `占比 ${formatPct(s.calls ? s.slow_calls / s.calls : null)}`,
+      ...(drill && s.slow_calls > 0
+        ? { to: auditLink({ ...drill, slow: true }), linkText: '查看慢调用' }
+        : {}),
     },
     {
       label: '无角色调用',

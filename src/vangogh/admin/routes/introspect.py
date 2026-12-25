@@ -15,7 +15,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -93,15 +92,15 @@ async def _audited_admin_call(
 async def list_duckdb_tables(
     _p: AdminPrincipal = _TABLES_READ,
 ):
-    """枚举 ``business_duckdb.allowed_schemas`` 内的所有业务表。
+    """枚举业务库内的所有基表。
 
     供 agent / 运营在批量起 ``target_kind=table_doc`` 提案前先确认表面——admin REST
     唯一允许的"全库表名"出口。只读，不读 ``tables_meta``、不写库。
 
     - 业务库不可达 → 503 BUSINESS_DB_UNAVAILABLE
-    - 返回 ``[{name, schema}]``，按 ``(schema, name)`` 升序；``allowed_schemas`` 为空时返回 ``[]``
+    - 返回 ``[{name, schema}]``，按表名升序
     """
-    return await asyncio.to_thread(tables_svc.list_business_tables)
+    return await tables_svc.list_business_tables()
 
 
 @router.get("/duckdb/tables/{name}")
@@ -111,11 +110,12 @@ async def introspect_duckdb_table(
 ):
     """只读探查业务库一张表的 schema；不写 tables_meta。
 
-    - 表不在 ``business_duckdb.allowed_schemas`` 限定的 schema 范围内 → 404
+    - 表不在业务库内 → 404
     - 业务库不可达 → 503 BUSINESS_DB_UNAVAILABLE
-    - 返回 ``{name, schema, columns:[{name, type, nullable, cn_name, semantic, masked}], source:"duckdb"}``
+    - 返回 ``{name, schema, columns:[{name, type, nullable, cn_name, semantic, masked}], source:"local"}``；
+      ``cn_name`` 预填列注释
     """
-    return await asyncio.to_thread(tables_svc.introspect_business_table, name)
+    return await tables_svc.introspect_business_table(name)
 
 
 # ---------------- 远程数据源（config.ini [data_source.*]）----------------
@@ -211,7 +211,7 @@ class DuckdbQueryReq(BaseModel):
 
     ``sql`` 上限 20k 字符——避免拍脑袋贴整段产品取数到审计表；如果运营真要跑长 SQL，
     应该走 ``sql_template`` 资产 + 客户端 gateway 而不是这里。``limit`` 可选，最终上限
-    被 ``business_duckdb.row_limit`` 截顶。
+    被 业务库 ``row_limit`` 截顶。
     """
 
     sql: str = Field(..., min_length=1, max_length=20000)
@@ -224,11 +224,11 @@ async def query_duckdb(
     session: AsyncSession = Depends(get_session),
     principal: AdminPrincipal = _DUCKDB_QUERY,
 ):
-    """对业务库跑只读 SQL；read_only 连接 + row_limit 截断 + 审计落库。
+    """对业务库跑只读 SQL（所选引擎的方言）；引擎层只读 + row_limit 截断 + 审计落库。
 
     设计取舍：
-    - 不做 SQL 文本黑名单——靠 ``read_only=True`` 在引擎层挡掉写操作；任何 INSERT /
-      UPDATE / DELETE / CREATE / ATTACH 会被 DuckDB 直接报 ``BACKEND_SQL_ERROR``。
+    - 不做 SQL 文本黑名单——靠引擎层只读（DuckDB 只读挂载 / MySQL 只读账号与会话）挡掉写操作；
+      任何 INSERT / UPDATE / DELETE / CREATE 会被直接报 ``BACKEND_SQL_ERROR``。
     - 每次调用（无论成败）都写一条 ``vangogh_audit_log``，``payload_hash`` 是 SQL
       的 sha256（不存原文），``details.actor`` 记 admin 用户名，便于事后追责。
     - 大结果集 ``truncated=true`` 提示运营换更精确的 ``WHERE`` 而不是放任全表扫。

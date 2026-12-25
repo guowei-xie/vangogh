@@ -1,4 +1,5 @@
 import client from './client'
+import type { TokenInstallChannel } from './tokens'
 
 // 个人访问令牌（PAT）是后台用户的子资源：/admin-users/{userId}/tokens
 export interface CreatePatReq {
@@ -13,6 +14,7 @@ export interface CreatePatResp {
   username: string
   label: string | null
   expires_at: string | null
+  install_channels: TokenInstallChannel[]
 }
 
 export interface PatListItem {

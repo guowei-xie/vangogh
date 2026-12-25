@@ -64,7 +64,20 @@
         </el-tag>
       </template>
     </el-table-column>
-    <el-table-column prop="candidate_count" label="候选数" width="90" align="center" sortable="custom" />
+    <el-table-column prop="candidate_count" label="候选数" width="110" align="center" sortable="custom">
+      <template #default="{ row }">
+        {{ row.candidate_count }}
+        <el-tooltip
+          v-if="row.reviewer_revised_count || row.has_reviewer_note"
+          :content="row.reviewer_revised_count ? `其中 ${row.reviewer_revised_count} 条经审批人修正` : '带审批人补充说明'"
+          placement="top"
+        >
+          <el-tag size="small" type="warning" style="margin-left: 4px">
+            {{ row.reviewer_revised_count ? `修正${row.reviewer_revised_count}` : '说明' }}
+          </el-tag>
+        </el-tooltip>
+      </template>
+    </el-table-column>
     <el-table-column prop="consume_count" label="消费" width="80" align="center" sortable="custom" />
     <el-table-column label="最近提案" width="110">
       <template #default="{ row }">

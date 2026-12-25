@@ -20,8 +20,13 @@ def _ok_sum() -> Any:
     # ok 是 SmallInteger，MySQL 下不 cast 会把 SUM 结果算成 Decimal 字符串
     return func.sum(func.cast(AuditLog.ok, Integer))
 
+def slow_cond() -> Any:
+    """「慢调用」的判定，看板计数与审计明细筛选共用这一处。"""
+    return AuditLog.latency_ms > SLOW_CALL_MS
+
+
 def _slow_sum() -> Any:
-    return func.sum(case((AuditLog.latency_ms > SLOW_CALL_MS, 1), else_=0))
+    return func.sum(case((slow_cond(), 1), else_=0))
 
 def _rate(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4) if denominator else None

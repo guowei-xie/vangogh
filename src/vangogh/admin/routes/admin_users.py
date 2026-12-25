@@ -25,7 +25,7 @@ from vangogh.admin.schemas import (
     PatListItem,
     UpdatePatExpiresReq,
 )
-from vangogh.admin.services import admin_tokens_svc, admin_user_svc
+from vangogh.admin.services import admin_tokens_svc, admin_user_svc, plugin_build_svc
 from vangogh.common.db import get_session
 from vangogh.common.errors import PermissionDenied
 from vangogh.common.models import AdminUser
@@ -177,14 +177,20 @@ async def create_user_token(
     session: AsyncSession = Depends(get_session),
     principal: AdminPrincipal = Depends(require_perm("admin_users.write")),
 ):
-    """为该后台账号签发 PAT，明文仅返回一次。"""
-    return await admin_tokens_svc.create_pat(
+    """为该后台账号签发 PAT，明文仅返回一次（附运营 skill 安装说明直链）。"""
+    resp = await admin_tokens_svc.create_pat(
         session,
         admin_user_id=user_id,
         label=req.label,
         expires_in_days=req.expires_in_days,
         operator=principal.username,
     )
+    return {
+        **resp,
+        "install_channels": [
+            c.model_dump() for c in plugin_build_svc.install_channels_for_pat()
+        ],
+    }
 
 
 @router.post("/{user_id}/tokens/{token_id}/revoke")

@@ -107,7 +107,6 @@ async def aggregate_permissions(session: AsyncSession, user: AdminUser) -> froze
     """通过 admin_user_roles → admin_role_permissions 一次 join 拉取该账号的角色权限码。
 
     仅在非超管路径调用（超管由调用方直接填 PERMISSION_CODES 全集）。
-    Bearer 请求路径与飞书卡片回调（lark_card_consumer）共用。
     """
     rows = (
         await session.execute(

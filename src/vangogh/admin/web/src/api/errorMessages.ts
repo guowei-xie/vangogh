@@ -18,6 +18,9 @@ export const ERROR_MESSAGES: Record<string, string> = {
   FORBIDDEN_STMT: '仅允许 SELECT / WITH 查询',
   FORBIDDEN_FUNC: '该 SQL 使用了禁用函数',
   QUERY_TIMEOUT: '业务库查询超时',
+  ROLE_CONFIG_INCOMPLETE: '角色包或表元数据配置不完整，请补登表结构或调整权限',
+  RESULT_TOO_LARGE: '查询结果过大，请收窄范围',
+  PLATFORM_CONFIG_ERROR: '平台配置错误',
 
   // 角色包
   ROLE_PACK_NOT_FOUND: '角色包不存在',
@@ -50,6 +53,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
   FEEDBACK_DUP_ID: '候选 id 重复',
   FEEDBACK_PREFERENCE_LEAKED: '候选不应包含 preference 类型',
   FEEDBACK_BAD_SHAPE: '候选字段缺失或格式错误',
+  FEEDBACK_BATCH_CONFLICT: '该批次号已提交过不同内容，请换一个批次号',
   FM_NOT_FOUND: '反馈素材不存在',
   FM_BAD_STATUS: '素材状态不合法',
   FM_ARCHIVED: '已归档素材不可创建提案',
@@ -101,8 +105,31 @@ function formatValidationDetails(details: unknown): string | null {
   return parts.join('；')
 }
 
+/**
+ * SCOPE_DENIED（角色运营越出绑定角色包）：服务端 details.hint 已是给人看的处置说明，
+ * 直接用它；表范围超限（reason=acl_expand）再补上具体超出了哪些表 / 列。
+ */
+function describeScopeDenied(err: BackendErrorBody, fallback: string): string {
+  const d = (err.details ?? {}) as {
+    hint?: string
+    added_tables?: string[]
+    opened_columns?: Record<string, string[]>
+    changed_row_filters?: string[]
+  }
+  const parts: string[] = []
+  if (d.added_tables?.length) parts.push(`新增表：${d.added_tables.join('、')}`)
+  const opened = Object.entries(d.opened_columns ?? {})
+  if (opened.length) {
+    parts.push(`放开禁查列：${opened.map(([t, cols]) => `${t}（${cols.join('、')}）`).join('；')}`)
+  }
+  if (d.changed_row_filters?.length) parts.push(`改了行过滤：${d.changed_row_filters.join('、')}`)
+  const base = d.hint ?? err.message ?? fallback
+  return parts.length ? `${base}。${parts.join('；')}` : base
+}
+
 /** 错误体 → 人话；VALIDATION_ERROR 附上字段定位。拦截器 toast 与调用方自行展示共用这一口径。 */
 export function describeBackendError(err: BackendErrorBody, fallback: string): string {
+  if (err.code === 'SCOPE_DENIED') return describeScopeDenied(err, fallback)
   const friendly = humanizeError(err.code, err.message ?? fallback)
   const detail = err.code === 'VALIDATION_ERROR' ? formatValidationDetails(err.details) : null
   return detail ? `${friendly}（${detail}）` : friendly

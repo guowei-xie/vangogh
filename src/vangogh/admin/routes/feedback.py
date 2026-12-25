@@ -96,6 +96,8 @@ async def get_feedback(
         "expected_outcome": row.expected_outcome,
         "candidates": row.candidates_json,
         "candidate_decisions": row.candidate_decisions_json,
+        # 已处理视图展示用：采纳候选替换为审批人修订版（与素材池同形），原稿仍在 candidates
+        "display_candidates": feedback_approval_svc.display_candidates(row),
         "accepted_candidate_count": feedback_approval_svc.accepted_count(row),
     }
 

@@ -18,6 +18,7 @@ from vangogh.admin.services import (
     impact_svc,
     role_pack_operator_svc,
     role_pack_svc,
+    scope_svc,
 )
 from vangogh.common.db import get_session
 from vangogh.common.errors import VangoghError
@@ -37,13 +38,36 @@ _SYSTEM_PROMPT_CODE_SUFFIX = role_pack_svc.SYSTEM_PROMPT_CODE_SUFFIX
 
 router = APIRouter(prefix="/role-packs", tags=["role_packs"])
 
+# 绑定角色包的运营（principal.scoped_role_pack_id 非 None）在本文件的收敛：
+# - 读：只见本角色包，其它一律 404（scope_svc.ensure_role_pack_readable）；
+# - 写：只可对本角色包组装版本 / 保存草稿 / 设为发布中（scope_svc.OPERATOR_ROLE_PACK_ACTIONS），
+#   且新版本的表范围不得超出当前已发布版本；其余写动作 403。
+# 每个写路由都必须调 _guard_write——role_packs.write 这个权限码本身不带范围。
+
+
+async def _guard_write(
+    session: AsyncSession, principal: AdminPrincipal, code: str, action: str
+) -> None:
+    await scope_svc.ensure_role_pack_action(
+        session, code, action, principal.scoped_role_pack_id
+    )
+
+
+async def _guard_read(
+    session: AsyncSession, principal: AdminPrincipal, code: str
+) -> None:
+    await scope_svc.ensure_role_pack_readable(
+        session, code, principal.scoped_role_pack_id
+    )
+
 
 @router.post("")
 async def create_role_pack(
     req: CreateRolePackReq,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_WRITE,
+    principal: AdminPrincipal = _RP_WRITE,
 ):
+    await _guard_write(session, principal, req.code, "create")
     dup = (
         await session.execute(select(RolePack).where(RolePack.code == req.code))
     ).scalar_one_or_none()
@@ -82,9 +106,11 @@ async def list_role_packs(
         ),
     ),
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_READ,
+    principal: AdminPrincipal = _RP_READ,
 ):
     stmt = select(RolePack)
+    if principal.scoped_role_pack_id is not None:
+        stmt = stmt.where(RolePack.id == principal.scoped_role_pack_id)
     if archived is True:
         stmt = stmt.where(RolePack.status == "archived")
     else:
@@ -116,12 +142,15 @@ async def list_role_packs(
 async def get_role_pack(
     code: str,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_READ,
+    principal: AdminPrincipal = _RP_READ,
 ):
     role = (
         await session.execute(select(RolePack).where(RolePack.code == code))
     ).scalar_one_or_none()
-    if role is None:
+    if role is None or (
+        principal.scoped_role_pack_id is not None
+        and role.id != principal.scoped_role_pack_id
+    ):
         raise VangoghError("ROLE_PACK_NOT_FOUND", f"{code} 不存在", 404)
     versions = (
         await session.execute(
@@ -174,13 +203,14 @@ async def patch_role_pack(
     code: str,
     req: RolePackMetaPatchReq,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_WRITE,
+    principal: AdminPrincipal = _RP_WRITE,
 ):
     """修改角色包的 name / description 元数据（role_packs 表，非 manifest 快照）。
 
-    description 通常是路由摘要文案。修改后立即对客户端 /vangogh ask 的差异探针
+    description 通常是路由摘要文案。修改后立即对客户端 /vangogh:ask 的差异探针
     （读 list_role_packs）可见；但要让客户端缓存的 manifest_json["description"] 也更新，
     仍需 compose 新的 role_pack_version 并 release。"""
+    await _guard_write(session, principal, code, "patch_meta")
     return await role_pack_svc.patch_role_pack_meta(
         session,
         code,
@@ -194,8 +224,9 @@ async def delete_role_pack(
     code: str,
     req: DeleteRolePackReq,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_WRITE,
+    principal: AdminPrincipal = _RP_WRITE,
 ):
+    await _guard_write(session, principal, code, "archive")
     return await role_pack_svc.archive_role_pack(session, code, req.confirmation_code)
 
 
@@ -203,8 +234,9 @@ async def delete_role_pack(
 async def restore_role_pack(
     code: str,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_WRITE,
+    principal: AdminPrincipal = _RP_WRITE,
 ):
+    await _guard_write(session, principal, code, "restore")
     return await role_pack_svc.restore_role_pack(session, code)
 
 
@@ -213,8 +245,15 @@ async def compose_version(
     code: str,
     req: ComposeVersionReq,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_WRITE,
+    principal: AdminPrincipal = _RP_WRITE,
 ):
+    await _guard_write(session, principal, code, "compose")
+    await scope_svc.ensure_table_acl_within_released(
+        session,
+        role_code=code,
+        table_acl=req.table_acl,
+        scope_role_pack_id=principal.scoped_role_pack_id,
+    )
     return await role_pack_svc.compose_version(session, code, req)
 
 
@@ -224,9 +263,10 @@ async def update_draft_version(
     version: str,
     req: ComposeVersionReq,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_WRITE,
+    principal: AdminPrincipal = _RP_WRITE,
 ):
     """覆盖保存一个未发布、未被 pin 过的草稿版本（原地更新 manifest）。"""
+    await _guard_write(session, principal, code, "update_draft")
     if req.version != version:
         raise VangoghError(
             "VERSION_MISMATCH",
@@ -234,6 +274,12 @@ async def update_draft_version(
             422,
             {"path_version": version, "body_version": req.version},
         )
+    await scope_svc.ensure_table_acl_within_released(
+        session,
+        role_code=code,
+        table_acl=req.table_acl,
+        scope_role_pack_id=principal.scoped_role_pack_id,
+    )
     return await role_pack_svc.update_draft_version(session, code, version, req)
 
 
@@ -242,13 +288,31 @@ async def set_current_version(
     code: str,
     version: str,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_WRITE,
+    principal: AdminPrincipal = _RP_WRITE,
 ):
     """将该版本设为"发布中"，同 role_pack 下其他 released 版本会自动回落为 draft。
 
     返回字段 `previous_released_version`：被自动回退为 draft 的旧版本号（无则为 null），
     供前端在成功 toast 中提示用户自动发生的回退动作。
     """
+    await _guard_write(session, principal, code, "release")
+    if principal.scoped_role_pack_id is not None:
+        # 发布才是表范围的真正闸门：草稿可能出自全量运营 apply 的扩表提案，或是更早的
+        # 宽范围版本——这类版本的发布同样要全量运营来做。
+        manifest = (
+            await session.execute(
+                select(RolePackVersion.manifest_json)
+                .join(RolePack, RolePack.id == RolePackVersion.role_pack_id)
+                .where(RolePack.code == code, RolePackVersion.version == version)
+            )
+        ).scalar_one_or_none()
+        if manifest is not None:
+            await scope_svc.ensure_table_acl_within_released(
+                session,
+                role_code=code,
+                table_acl=manifest.get("table_acl") or [],
+                scope_role_pack_id=principal.scoped_role_pack_id,
+            )
     result = await role_pack_svc.release_version(session, code, version)
     return {"ok": True, **result}
 
@@ -258,12 +322,13 @@ async def unrelease_version(
     code: str,
     version: str,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_WRITE,
+    principal: AdminPrincipal = _RP_WRITE,
 ):
     """把已发布版本下线：version released → draft，role active → draft。
 
     pin 关系保留；如需归档角色包仍需先解除 token 绑定（与 archive 校验一致）。
     """
+    await _guard_write(session, principal, code, "unrelease")
     return await role_pack_svc.unrelease_version(session, code, version)
 
 
@@ -273,9 +338,10 @@ async def replace_version_assignment(
     version: str,
     req: ReplaceVersionAssignmentReq,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_WRITE,
+    principal: AdminPrincipal = _RP_WRITE,
 ):
     """全量替换该版本下的 pin 列表（PUT 语义）。"""
+    await _guard_write(session, principal, code, "assignment")
     result = await role_pack_svc.replace_version_assignment(
         session, code, version, req.token_ids
     )
@@ -286,9 +352,10 @@ async def replace_version_assignment(
 async def list_bound_tokens(
     code: str,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_READ,
+    principal: AdminPrincipal = _RP_READ,
 ):
     """列出已绑定该角色包的 token 及其 pinned_version，供指派 UI 使用。"""
+    await _guard_read(session, principal, code)
     return await role_pack_svc.list_bound_tokens(session, code)
 
 
@@ -296,9 +363,10 @@ async def list_bound_tokens(
 async def get_role_pack_operator(
     code: str,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_READ,
+    principal: AdminPrincipal = _RP_READ,
 ):
     """查询该角色包绑定的后台运营（1:1）；未绑定返回 {"bound": false}。"""
+    await _guard_read(session, principal, code)
     return await role_pack_operator_svc.get_operator(session, code)
 
 
@@ -310,6 +378,7 @@ async def bind_role_pack_operator(
     principal: AdminPrincipal = _RP_WRITE,
 ):
     """绑定/换绑角色运营（PUT 替换语义），自动挂载内置「角色运营」后台角色。"""
+    await _guard_write(session, principal, code, "bind_operator")
     return await role_pack_operator_svc.bind_operator(
         session, code, req.admin_user_id, operator=principal.username
     )
@@ -322,6 +391,7 @@ async def unbind_role_pack_operator(
     principal: AdminPrincipal = _RP_WRITE,
 ):
     """解绑角色运营（幂等），自动卸载内置「角色运营」后台角色。"""
+    await _guard_write(session, principal, code, "unbind_operator")
     return await role_pack_operator_svc.unbind_operator(
         session, code, operator=principal.username
     )
@@ -332,12 +402,15 @@ async def get_version_manifest(
     code: str,
     version: str,
     session: AsyncSession = Depends(get_session),
-    _p: AdminPrincipal = _RP_READ,
+    principal: AdminPrincipal = _RP_READ,
 ):
     role = (
         await session.execute(select(RolePack).where(RolePack.code == code))
     ).scalar_one_or_none()
-    if role is None:
+    if role is None or (
+        principal.scoped_role_pack_id is not None
+        and role.id != principal.scoped_role_pack_id
+    ):
         raise VangoghError("ROLE_PACK_NOT_FOUND", f"{code} 不存在", 404)
     v = (
         await session.execute(

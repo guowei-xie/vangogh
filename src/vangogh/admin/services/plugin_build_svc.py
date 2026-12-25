@@ -13,36 +13,11 @@ import json
 import logging
 from pathlib import Path
 
-from vangogh.admin.schemas import PluginChannelInfo
+from vangogh.admin.schemas import PluginChannelInfo, TokenInstallChannel
 from vangogh.common.config import get_config
+from vangogh.common.plugin_channels import CHANNEL_LAYOUT, VERSION_FILENAME
 
 logger = logging.getLogger(__name__)
-
-# static/download 下各渠道的产物布局。名字必须与 scripts/build_plugin_release.sh 的
-# case 分支逐字一致：后台只读产物，对不上不会报错、只会永远显示「未构建」，所以改名
-# 两边同步（由 tests/unit/test_plugin_channel_layout.py 守着）。
-CHANNEL_LAYOUT: dict[str, dict[str, str]] = {
-    "claude-code": {
-        "channel_dir": "claude-plugin",
-        "latest_filename": "vangogh-plugin-latest.tar.gz",
-        "install_doc_filename": "INSTALL.md",
-    },
-    "codex": {
-        "channel_dir": "codex-plugin",
-        "latest_filename": "vangogh-codex-plugin-latest.tar.gz",
-        "install_doc_filename": "CODEX_INSTALL.md",
-    },
-    "openclaw": {
-        "channel_dir": "openclaw-plugin",
-        "latest_filename": "vangogh-openclaw-plugin-latest.tar.gz",
-        "install_doc_filename": "OPENCLAW_INSTALL.md",
-    },
-    "skill-vangogh-operate": {
-        "channel_dir": "skill-vangogh-operate",
-        "latest_filename": "vangogh-operate-skill-latest.tar.gz",
-        "install_doc_filename": "SKILL_INSTALL.md",
-    },
-}
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -66,7 +41,7 @@ def describe_channel(channel: str) -> PluginChannelInfo:
     latest_filename = layout["latest_filename"]
     install_doc_filename = layout["install_doc_filename"]
     base = _static_root() / "download" / channel_dir
-    version_path = base / "plugin-version.json"
+    version_path = base / VERSION_FILENAME
     latest_path = base / latest_filename
     install_doc_path = base / install_doc_filename
 
@@ -119,3 +94,40 @@ def describe_channel(channel: str) -> PluginChannelInfo:
 
 def list_channels() -> list[PluginChannelInfo]:
     return [describe_channel(ch) for ch in CHANNEL_LAYOUT]
+
+
+# 用 token 安装的客户端渠道（顺序即前端展示顺序，首个为默认）。运营 skill 渠道用后台
+# PAT 而非用户 token，不在此列。
+TOKEN_INSTALL_CHANNELS: dict[str, str] = {
+    "claude-code": "Claude Code",
+    "codex": "Codex",
+}
+
+
+def _install_channels(channels: dict[str, str]) -> list[TokenInstallChannel]:
+    return [
+        TokenInstallChannel(
+            channel=ch,
+            label=label,
+            install_doc_url=describe_channel(ch).install_doc_url,
+        )
+        for ch, label in channels.items()
+    ]
+
+
+def install_channels_for_token() -> list[TokenInstallChannel]:
+    """签发 / 重置 token 时附带的各渠道安装说明直链。
+
+    随 token 接口返回而不让前端调 /plugin-builds/channels：后者要 plugin_builds.read，
+    只有 tokens.write 的运营也得能拿到安装文案。
+    """
+    return _install_channels(TOKEN_INSTALL_CHANNELS)
+
+
+# 后台用户 PAT 只用于运营 skill。
+PAT_INSTALL_CHANNELS: dict[str, str] = {"skill-vangogh-operate": "运营技能"}
+
+
+def install_channels_for_pat() -> list[TokenInstallChannel]:
+    """签发后台 PAT 时附带的运营 skill 安装说明直链（同上，免 plugin_builds.read）。"""
+    return _install_channels(PAT_INSTALL_CHANNELS)

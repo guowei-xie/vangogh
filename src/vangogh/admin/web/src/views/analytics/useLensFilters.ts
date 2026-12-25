@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 
 import type { Granularity } from '../../api/analytics'
 
-type RangePreset = '7' | '30' | '90' | 'custom'
+type RangePreset = 'today' | '7' | '30' | '90' | 'custom'
 const FMT = 'YYYY-MM-DDTHH:mm:ss'
 
 /** 本视角摆哪些筛选控件。与后端 Scope.ACCEPTS 同名，联调时对得上。 */
@@ -62,16 +62,20 @@ export function useLensFilters(opts: LensFilterOptions) {
 
   /** 以 range 为准，preset 只负责 radio 高亮——两个字段表示同一件事时，
    *  多出来的 "custom 但没选范围" 分支只有手拼 URL 才到得了，且会静默退回默认窗口。 */
-  const window = computed<{ from: string; to: string }>(() =>
-    state.range
-      ? { from: state.range[0], to: state.range[1] }
-      : {
-          from: dayjs()
-            .subtract(Number(state.preset) || 30, 'day')
-            .format(FMT),
-          to: dayjs().format(FMT),
-        },
-  )
+  const window = computed<{ from: string; to: string }>(() => {
+    if (state.range) return { from: state.range[0], to: state.range[1] }
+    const now = dayjs()
+    if (state.preset === 'today') {
+      // 今日 00:00 → 此刻。恰好零点整打开时 from==to，后端会以 BAD_TIME_RANGE 拒绝，补 1 秒。
+      const from = now.startOf('day')
+      const to = now.isAfter(from) ? now : from.add(1, 'second')
+      return { from: from.format(FMT), to: to.format(FMT) }
+    }
+    return {
+      from: now.subtract(Number(state.preset) || 30, 'day').format(FMT),
+      to: now.format(FMT),
+    }
+  })
 
   /**
    * 只下发本视角接受的参数。多传一个后端就会 400（UNSUPPORTED_FILTER）——

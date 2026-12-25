@@ -1,5 +1,5 @@
 /**
- * 角色包版本号约定（PRD §5.4）：`YYYY.MM.DD.N`，N 为当日序号。
+ * 角色包版本号约定：`YYYY.MM.DD.N`，N 为当日序号。
  */
 export const VERSION_RE = /^\d{4}\.\d{2}\.\d{2}\.\d+$/
 

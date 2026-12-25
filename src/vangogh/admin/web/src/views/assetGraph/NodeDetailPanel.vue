@@ -158,7 +158,7 @@ const overviewRows = computed(() => {
       push('窗口调用', m.calls ?? 0)
       break
     case 'data_source':
-      push('类型', n.local ? '本地 DuckDB' : '远程 SQL-over-HTTP')
+      push('类型', n.local ? '本地业务库' : '远程 SQL-over-HTTP')
       break
     default:
       push('引用角色包', m.ref_count ?? 0)

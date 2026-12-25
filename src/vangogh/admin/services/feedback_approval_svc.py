@@ -1,11 +1,11 @@
-"""反馈审批共享服务：web route 与飞书卡片回调两条通道的唯一写入口。
+"""反馈审批共享服务：后台 web route 的唯一写入口（飞书卡片只做通知，不承载审批）。
 
 从 admin/routes/feedback.py 抽出，收敛三件事：
-- **行锁 + 幂等**：with_for_update 防 web/卡片并发双审；status 已非 new 时返回
+- **行锁 + 幂等**：with_for_update 防多名运营并发双审；status 已非 new 时返回
   already_processed，不写库（web 端由此从「静默覆盖」变为 409）。
-- **审计**：details 增加 channel 字段区分 admin_web / lark_card。
-- **卡片同步**：commit 后 fire-and-forget 把该反馈全部已发卡片 PATCH 成已处理态，
-  多接收人（兜底场景）与双通道下卡片状态保持一致；失败只记日志。
+- **审计**：details 带 channel 字段（新写入恒为 admin_web；历史记录可能是已下线的 lark_card）。
+- **卡片同步**：commit 后 fire-and-forget 把该反馈全部已发通知卡片 PATCH 成当前状态形态，
+  多接收人（兜底场景）下卡片状态保持一致；失败只记日志。
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from vangogh.gateway.audit import payload_hash
 log = get_logger("feedback_approval")
 
 ApprovalAction = Literal["accept", "reject"]
-ApprovalChannel = Literal["admin_web", "lark_card"]
+ApprovalChannel = Literal["admin_web"]
 
 
 def _archived_reason(feedback_id: int, verb: str, reason: str | None) -> str:
@@ -76,7 +76,6 @@ def _audit(row: Feedback, *, tool: str, rows_returned: int, details: dict[str, A
 def raise_if_already_processed(outcome: ApprovalOutcome) -> None:
     """已处理反馈的 409 语义归本服务所有；HTTP 入口（web route）统一调用。
 
-    卡片回调入口不用它——回调没有 HTTP 状态码，按 already_processed 出 toast。
     """
     if outcome.already_processed:
         raise VangoghError(
@@ -94,6 +93,23 @@ def decision_counts(feedback: Feedback) -> tuple[int, int]:
     if decisions:
         return sum(1 for d in decisions if d.get("decision") == "accept"), total
     return (total if feedback.status == "accepted" else 0), total
+
+
+def display_candidates(feedback: Feedback) -> list[dict[str, Any]]:
+    """已处理反馈的候选展示版：被采纳且带修正 / 说明的候选替换为与素材池同形的修订版。"""
+    candidates = feedback.candidates_json or []
+    by_index = {d.get("index"): d for d in feedback.candidate_decisions_json or []}
+    out = []
+    for i, cand in enumerate(candidates):
+        d = by_index.get(i)
+        if d and d.get("decision") == "accept":
+            cand = revised_candidate(
+                cand, note=d.get("note"), edits=d.get("revised"), actor=d.get("actor") or ""
+            )
+        else:
+            cand = feedback_material_svc.strip_reviewer_keys(cand)
+        out.append(cand)
+    return out
 
 
 def accepted_count(feedback: Feedback) -> int | None:
@@ -124,6 +140,73 @@ def _validate_decisions(
                 422,
                 {"index": i, "given": str(given), "actual": str(actual)},
             )
+
+
+# 修正后正文的长度上限；原文本身更长时以原文长度为准（否则长 SQL 模板改一行也提交不了）
+REVISION_MAX_LEN = {"summary": 2000, "diff_or_new": 20000}
+
+
+def _normalize_revision(index: int, cand: dict[str, Any], dec: dict[str, Any]) -> None:
+    """就地把 dec 的 note / edits 规整为 note: str|None、edits: {字段: 新值}（只留真改动）。
+
+    可改字段的白名单只在 schemas.CandidateEdits（extra=forbid）一处，这里不再重复校验。
+    - 只有采纳能带修正：忽略的候选不进素材池，带了修正就是前端状态没清干净，直接 422；
+    - 改成空串 422（要删内容请忽略该候选）；与原文（去首尾空白后）相同视为未改，丢弃。
+    """
+    note = (dec.get("note") or "").strip() or None
+    raw_edits = {k: v for k, v in (dec.get("edits") or {}).items() if v is not None}
+    if dec.get("decision") != "accept":
+        if note or raw_edits:
+            raise VangoghError(
+                "FEEDBACK_REVISION_ON_REJECT",
+                f"第 {index + 1} 条候选选择了忽略，不能附带修正或审批说明",
+                422,
+                {"index": index},
+            )
+        dec["note"], dec["edits"] = None, {}
+        return
+    edits: dict[str, str] = {}
+    for field, value in raw_edits.items():
+        if not value.strip():
+            raise VangoghError(
+                "FEEDBACK_REVISION_EMPTY",
+                f"第 {index + 1} 条候选的 {field} 不能改为空；不需要这条请选择忽略",
+                422,
+                {"index": index, "field": field},
+            )
+        orig = str(cand.get(field) or "")
+        limit = max(REVISION_MAX_LEN[field], len(orig))
+        if len(value) > limit:
+            raise VangoghError(
+                "FEEDBACK_REVISION_TOO_LONG",
+                f"第 {index + 1} 条候选的 {field} 超长（{len(value)} > {limit}）",
+                422,
+                {"index": index, "field": field, "max": limit, "got": len(value)},
+            )
+        if value.strip() != orig.strip():
+            edits[field] = value
+    dec["note"], dec["edits"] = note, edits
+
+
+def revised_candidate(
+    cand: dict[str, Any], *, note: str | None, edits: dict[str, str] | None, actor: str
+) -> dict[str, Any]:
+    """进素材池的候选：修正覆盖正文，原值收进 original，审批说明与修正人一并带上。
+
+    下游（运营 skill / MCP get_feedback_material）以 reviewer_* 字段识别「经审批人修正」，
+    无修正无说明时原样返回，素材与改造前完全一致。后台反馈详情页的已处理视图也经此合成，
+    保证两处展示同一份修订版。
+    """
+    base = feedback_material_svc.strip_reviewer_keys(cand)
+    edits = edits or {}
+    if not note and not edits:
+        return base
+    out = {**base, **edits, "reviewer_edited": bool(edits), "reviewed_by": actor}
+    if note:
+        out["reviewer_note"] = note
+    if edits:
+        out["original"] = {k: base.get(k) for k in edits}
+    return out
 
 
 async def approve(
@@ -160,8 +243,9 @@ async def resolve(
     channel: ApprovalChannel,
 ) -> ApprovalOutcome:
     """逐条采纳/忽略：decisions 按候选数组顺序全覆盖，每项
-    {candidate_id?, decision: "accept"|"reject", reason?}。
-    ≥1 条采纳 → accepted 并生成仅含被采纳候选的素材；全忽略 → rejected 无素材。
+    {candidate_id?, decision: "accept"|"reject", reason?, note?, edits?}。
+    ≥1 条采纳 → accepted 并生成仅含被采纳候选（含审批人修正）的素材；全忽略 → rejected 无素材。
+    Feedback.candidates_json 始终保留提交人原稿，修正只体现在决策明细与素材里。
     """
     return await _decide(
         session,
@@ -219,18 +303,27 @@ async def _decide(
     }
     accepted: list[dict[str, Any]] | None = None  # None = 整批，素材沿用全量候选
     if decisions is not None:
-        accepted, rejected = [], []
-        for cand, dec in zip(candidates, decisions):
-            (accepted if dec.get("decision") == "accept" else rejected).append(cand)
-        entries = [
-            {
+        accepted, rejected, entries = [], [], []
+        for i, (cand, dec) in enumerate(zip(candidates, decisions)):
+            # 放在已处理短路之后：重复提交先得到「已被处理」，而不是修正内容的 422
+            _normalize_revision(i, cand, dec)
+            if dec.get("decision") == "accept":
+                accepted.append(
+                    revised_candidate(cand, note=dec["note"], edits=dec["edits"], actor=actor)
+                )
+            else:
+                rejected.append(cand)
+            entry: dict[str, Any] = {
                 "index": i,
                 "candidate_id": cand.get("id"),
                 "decision": dec.get("decision"),
                 "reason": dec.get("reason"),
             }
-            for i, (cand, dec) in enumerate(zip(candidates, decisions))
-        ]
+            if dec.get("note"):
+                entry["note"] = dec["note"]
+            if dec.get("edits"):
+                entry["revised"] = dict(dec["edits"])
+            entries.append(entry)
         decided_at = _now().isoformat(timespec="seconds")
         row.candidate_decisions_json = [
             {**e, "actor": actor, "decided_at": decided_at} for e in entries
@@ -238,7 +331,12 @@ async def _decide(
         is_accept = bool(accepted)
         tool = "feedback.resolve"
         details.update(
-            decisions=entries,
+            # 审计只记改了哪些字段，修正全文在 candidate_decisions_json 与素材里，避免审计行膨胀
+            decisions=[
+                {k: v for k, v in e.items() if k != "revised"}
+                | ({"revised_fields": list(e["revised"])} if "revised" in e else {})
+                for e in entries
+            ],
             accepted_candidate_ids=[str(c["id"]) for c in accepted if c.get("id")],
             rejected_candidate_ids=[str(c["id"]) for c in rejected if c.get("id")],
         )
@@ -262,6 +360,9 @@ async def _decide(
         material_status = material.status
         details["material_id"] = material.id
         details["material_created"] = material_created
+        if not material_created:
+            # 复用（restore 回 available 的）素材时候选已被本轮决策整体覆盖
+            details["material_candidates_overwritten"] = True
         rows_returned = 1
     else:
         # 全忽时回收池中素材：素材被 restore_material 从归档恢复后会重新变回
@@ -359,9 +460,9 @@ async def revert(
 
 
 async def build_status_card(session: AsyncSession, feedback: Feedback, channel: str) -> dict:
-    """按反馈当前状态构建卡片（回调原地更新与异步 PATCH 共用）。
+    """按反馈当前状态构建通知卡片（异步 PATCH 用）。
 
-    new = 待处理态（退回重审后重建，含 checker 表单/按钮，旧回调协议原样有效）；
+    new = 待处理态（退回重审后刷回，只有「去后台处理」跳转按钮）；
     其余为已处理态。卡片永远刷成当前 DB 状态对应形态，并发乱序下最终一致。
     """
     role_pack_name = None

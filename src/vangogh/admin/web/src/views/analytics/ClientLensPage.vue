@@ -18,6 +18,7 @@
           :tools="tools.data.value"
           :state="overview.state.value"
           :tools-state="tools.state.value"
+          :drill="drill"
           @retry="reload"
         />
       </el-tab-pane>
@@ -26,6 +27,7 @@
           :data="rolePacks.data.value"
           :state="rolePacks.state.value"
           :summary="overview.data.value?.summary ?? null"
+          :drill="drill"
           @retry="reload"
         />
       </el-tab-pane>
@@ -33,6 +35,7 @@
         <ClientAnalystsPanel
           :data="analysts.data.value"
           :state="analysts.state.value"
+          :drill="drill"
           @retry="reload"
         />
       </el-tab-pane>
@@ -70,15 +73,33 @@ import ClientRolePacksPanel from './panels/ClientRolePacksPanel.vue'
 import ConsumptionPanel from './panels/ConsumptionPanel.vue'
 import LensToolbar from './LensToolbar.vue'
 import { useLensFilters } from './useLensFilters'
+import type { AuditDrill } from '../../utils/auditLink'
 
 const { state, query, shows, onPresetChange, onRangeChange } = useLensFilters({
   accepts: ['role_code'],
   defaultTab: 'overview',
 })
 
+const auth = useAuthStore()
+
+/**
+ * 各面板下钻到调用明细的公共条件：看板当下的时间窗 + 角色筛选。
+ * 审计中心要 audit.read；没有这个权限时给 null，面板只显示数字、不出链接，
+ * 免得点进去被路由守卫挡住、看起来像功能坏了。
+ */
+const drill = computed<AuditDrill | null>(() =>
+  auth.hasPerm('audit.read')
+    ? {
+        from: query.value.from,
+        to: query.value.to,
+        source: 'client',
+        role_code: query.value.role_code,
+      }
+    : null,
+)
+
 // 角色筛选下拉的选项。/role-packs 会连带跑一次全库过时引用扫描，是个贵请求，
 // 拉一次就够——筛选条不随 Tab 变化。
-const auth = useAuthStore()
 const packs = ref<RolePackListItem[] | null>(null)
 
 onMounted(async () => {

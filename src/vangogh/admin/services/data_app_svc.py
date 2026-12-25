@@ -2,7 +2,7 @@
 
 应用 CRUD、API key 签发/吊销、ACL 与模板白名单全量替换、审计/用量统计、
 以某应用身份试跑。试跑直接调 gateway/query_service 共享管道（admin 进程与
-gateway 共享代码库与两个库，且已有 introspect 直连 DuckDB 的先例），
+gateway 共享代码库与两个库，且已有 introspect 直连业务库的先例），
 不转发 gateway HTTP——key 明文不落库，转发无法以应用身份鉴权。
 """
 from __future__ import annotations
@@ -342,11 +342,19 @@ async def query_audit(
             "err_code": r.err_code,
             "latency_ms": r.latency_ms,
             "rows_returned": r.rows_returned,
-            "details": r.details,
+            "details": _without_sql(r.details),
             "ts": r.ts,
         }
         for r in rows
     ]
+
+
+def _without_sql(details: dict[str, Any] | None) -> dict[str, Any] | None:
+    """去掉 SQL 原文：这个接口只要 data_apps.read，SQL 原文（含 WHERE 里的手机号、
+    ID 等字面值）只给有 audit.read 的人在审计中心看。"""
+    if not details:
+        return details
+    return {k: v for k, v in details.items() if k not in ("sql", "sql_truncated")}
 
 
 # ---------------- 试跑 ----------------

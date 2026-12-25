@@ -23,6 +23,10 @@ export interface CandidateDecision {
   actor: string
   reason: string | null
   decided_at: string
+  /** 审批说明（采纳时可填） */
+  note?: string | null
+  /** 修改后的字段值（只含改过的字段）；原值在 candidates 里 */
+  revised?: { summary?: string; diff_or_new?: string }
 }
 
 export interface FeedbackDetail extends Omit<FeedbackListItem, 'candidate_count' | 'has_context'> {
@@ -30,12 +34,22 @@ export interface FeedbackDetail extends Omit<FeedbackListItem, 'candidate_count'
   expected_outcome: string | null
   candidates: Record<string, unknown>[] | null
   candidate_decisions: CandidateDecision[] | null
+  /** 展示用候选：采纳且带修正 / 说明的替换为修订版（与素材池同形）；原稿仍在 candidates */
+  display_candidates?: Record<string, unknown>[] | null
+}
+
+export interface CandidateEdits {
+  summary?: string
+  diff_or_new?: string
 }
 
 export interface CandidateDecisionReq {
   candidate_id?: string | null
   decision: 'accept' | 'reject'
   reason?: string | null
+  /** 仅采纳可带：审批说明 + 正文修正；修订版进素材池，原稿保留 */
+  note?: string | null
+  edits?: CandidateEdits | null
 }
 
 export interface ResolveFeedbackResp {

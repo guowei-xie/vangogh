@@ -12,7 +12,7 @@ from vangogh.admin.schemas import (
     TokenDetailResp,
     UpdateTokenExpiresReq,
 )
-from vangogh.admin.services import tokens_svc
+from vangogh.admin.services import plugin_build_svc, tokens_svc
 from vangogh.common.db import get_session
 from vangogh.common.models import RolePack, Token, TokenRolePack
 
@@ -28,7 +28,10 @@ async def create_token(
     session: AsyncSession = Depends(get_session),
     _p: AdminPrincipal = _TOKENS_WRITE,
 ):
-    return await tokens_svc.create_or_bind_token(session, req)
+    resp = await tokens_svc.create_or_bind_token(session, req)
+    if resp.new_token:
+        resp.install_channels = plugin_build_svc.install_channels_for_token()
+    return resp
 
 
 @router.get("")
@@ -98,7 +101,13 @@ async def regenerate_token(
     _p: AdminPrincipal = _TOKENS_WRITE,
 ):
     """重新生成 token 明文（原 token 立即失效，新值仅返回一次）。"""
-    return await tokens_svc.regenerate_token(session, token_id)
+    result = await tokens_svc.regenerate_token(session, token_id)
+    return {
+        **result,
+        "install_channels": [
+            c.model_dump() for c in plugin_build_svc.install_channels_for_token()
+        ],
+    }
 
 
 @router.post("/{token_id}/revoke")

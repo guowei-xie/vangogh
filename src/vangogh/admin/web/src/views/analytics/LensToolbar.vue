@@ -2,6 +2,7 @@
   <div class="page-toolbar page-toolbar--actions-only">
     <div class="page-toolbar__actions">
       <el-radio-group v-model="state.preset" size="default" @change="onPresetChange">
+        <el-radio-button label="today">今天</el-radio-button>
         <el-radio-button label="7">7 天</el-radio-button>
         <el-radio-button label="30">30 天</el-radio-button>
         <el-radio-button label="90">90 天</el-radio-button>

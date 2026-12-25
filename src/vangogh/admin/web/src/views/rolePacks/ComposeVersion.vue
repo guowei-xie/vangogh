@@ -145,6 +145,14 @@
     </el-form-item>
 
     <el-form-item label="table_acl">
+      <el-alert
+        v-if="scoped"
+        type="info"
+        :closable="false"
+        show-icon
+        title="角色运营只能在当前发布版本的表范围内调整：不能新增表、放开禁查列或改行过滤；需要扩大范围请移交全量视角运营。"
+        style="margin-bottom: 8px"
+      />
       <TableAclEditor v-model="tableAcl" />
     </el-form-item>
 
@@ -202,11 +210,13 @@ import {
 } from '../../api/content'
 import TableAclEditor from '../../components/TableAclEditor.vue'
 import { useDirtyGuard } from '../../composables/useDirtyGuard'
+import { useAuthStore } from '../../stores/auth'
 import { useLocalDraft } from '../../utils/localDraft'
 import { formatDateTime } from '../../utils/format'
 import { handleAssetConflict } from '../../composables/useAssetConflictResolver'
 
 const route = useRoute()
+const scoped = computed(() => useAuthStore().scopedRolePack !== null)
 const router = useRouter()
 const code = route.params.code as string
 

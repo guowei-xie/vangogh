@@ -251,7 +251,13 @@ async def list_proposals(
     status: str | list[str] | tuple[str, ...] | None = None,
     target_kind: str | None = None,
     limit: int | None = None,
+    *,
+    scope_role_pack_id: int | None = None,
+    viewer: str | None = None,
 ) -> list[dict[str, Any]]:
+    """scope_role_pack_id / viewer：绑定运营只看得到与本角色有关的提案（规则见
+    scope_svc.is_proposal_visible）；None=全量。过滤在 limit 之后做，绑定运营拿到的
+    条数可能少于 limit——现有带 limit 的调用方都是内部全量视角。"""
     stmt = select(ChangeProposal).order_by(ChangeProposal.created_at.desc())
     if status:
         if isinstance(status, str):
@@ -263,6 +269,19 @@ async def list_proposals(
     if limit is not None:
         stmt = stmt.limit(limit)
     proposals = (await session.execute(stmt)).scalars().all()
+    if scope_role_pack_id is not None:
+        cache: dict[tuple[str, str], Any] = {}
+        proposals = [
+            p
+            for p in proposals
+            if await scope_svc.is_proposal_visible(
+                session,
+                p,
+                scope_role_pack_id=scope_role_pack_id,
+                actor=viewer,
+                cache=cache,
+            )
+        ]
     if not proposals:
         return []
     ids = [p.id for p in proposals]
@@ -321,8 +340,19 @@ async def list_proposals(
     ]
 
 
-async def get_proposal(session: AsyncSession, proposal_id: int) -> dict[str, Any]:
+async def get_proposal(
+    session: AsyncSession,
+    proposal_id: int,
+    *,
+    scope_role_pack_id: int | None = None,
+    viewer: str | None = None,
+) -> dict[str, Any]:
     proposal = await _require_proposal(session, proposal_id)
+    # 范围外的提案对绑定运营等同不存在（404 防枚举，与反馈池 / 素材池口径一致）。
+    if not await scope_svc.is_proposal_visible(
+        session, proposal, scope_role_pack_id=scope_role_pack_id, actor=viewer
+    ):
+        raise VangoghError("CP_NOT_FOUND", f"proposal#{proposal_id} 不存在", 404)
     revisions = (
         await session.execute(
             select(ChangeProposalRevision)
@@ -519,8 +549,18 @@ async def apply_proposal(
         target_kind=proposal.target_kind,
         target_code=proposal.target_code,
         scope_role_pack_id=scope_role_pack_id,
+        proposal=proposal,
+        actor=reviewer,
     )
     _validate_payload(proposal.target_kind, revision.payload)
+    if proposal.target_kind == ROLE_PACK_VERSION_KIND:
+        # apply 会落一个版本草稿并整体替换该角色的 table_acl：绑定运营不得借此扩大取数范围。
+        await scope_svc.ensure_table_acl_within_released(
+            session,
+            role_code=proposal.target_code,
+            table_acl=revision.payload.get("table_acl") or [],
+            scope_role_pack_id=scope_role_pack_id,
+        )
     audit_payload = await _write_target(session, proposal, revision.payload)
     if warnings := await payload_warnings(session, proposal.target_kind, revision.payload):
         audit_payload["warnings"] = warnings
@@ -563,6 +603,8 @@ async def reject_proposal(
         target_kind=proposal.target_kind,
         target_code=proposal.target_code,
         scope_role_pack_id=scope_role_pack_id,
+        proposal=proposal,
+        actor=reviewer,
     )
     proposal.status = "rejected"
     proposal.reviewer = reviewer

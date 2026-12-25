@@ -60,6 +60,15 @@ def make_asset_router(spec: AssetCrudSpec) -> APIRouter:
         for check in ASSET_EXTRA_VALIDATORS.get(spec.asset_kind, ()):
             check(payload)
 
+    async def _own_role_code(session: AsyncSession, principal: AdminPrincipal) -> str | None:
+        """读收敛只针对系统提示词：绑定运营看不到其他角色的专属提示词（列表滤掉、详情 404）。
+
+        其余四类资产全量可读，便于复用；返回 None 表示本次请求不需要过滤
+        （非提示词 / 全量视角），调用方零开销跳过。"""
+        if spec.asset_kind != "system_prompt":
+            return None
+        return await scope_svc.bound_role_code(session, principal.scoped_role_pack_id)
+
     async def _get_or_404(session: AsyncSession, id: int):
         row = (
             await session.execute(select(model).where(model.id == id))
@@ -78,7 +87,7 @@ def make_asset_router(spec: AssetCrudSpec) -> APIRouter:
             ),
         ),
         session: AsyncSession = Depends(get_session),
-        _p: AdminPrincipal = _CA_READ,
+        principal: AdminPrincipal = _CA_READ,
     ):
         stmt = select(model).order_by(model.code)
         # 默认（archived 未传）= 只看在用；显式 archived=true 才返回已归档。
@@ -87,6 +96,9 @@ def make_asset_router(spec: AssetCrudSpec) -> APIRouter:
         else:
             stmt = stmt.where(model.enabled.is_(True))
         rows = (await session.execute(stmt)).scalars().all()
+        own_code = await _own_role_code(session, principal)
+        if own_code is not None:
+            rows = [r for r in rows if not scope_svc.is_foreign_role_prompt(r.code, own_code)]
         impact = await impact_svc.list_asset_impact(session, spec.asset_kind)
         return [
             {
@@ -140,9 +152,12 @@ def make_asset_router(spec: AssetCrudSpec) -> APIRouter:
     async def get_asset(
         id: int,
         session: AsyncSession = Depends(get_session),
-        _p: AdminPrincipal = _CA_READ,
+        principal: AdminPrincipal = _CA_READ,
     ):
         row = await _get_or_404(session, id)
+        own_code = await _own_role_code(session, principal)
+        if own_code is not None and scope_svc.is_foreign_role_prompt(row.code, own_code):
+            raise VangoghError(spec.code_404, f"{spec.label} 不存在", 404)
         refs = await impact_svc.list_referencing_versions(
             session, spec.asset_kind, row.code
         )

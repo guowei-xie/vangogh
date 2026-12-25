@@ -38,8 +38,27 @@
             <el-button link size="small" @click="exportTop">导出 CSV</el-button>
           </template>
           <el-table :data="props.data?.top ?? []" size="small" max-height="360">
-            <el-table-column prop="user_label" label="分析师" min-width="140" />
-            <el-table-column prop="calls" label="调用" width="80" align="right" />
+            <el-table-column label="分析师" min-width="140">
+              <template #default="{ row }">
+                <router-link v-if="row.token_hash && drill" class="drill-link" :to="userLink(row)">
+                  {{ row.user_label }}
+                </router-link>
+                <span v-else>{{ row.user_label }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="调用" width="80" align="right">
+              <template #default="{ row }">
+                <router-link
+                  v-if="row.token_hash && drill"
+                  class="drill-link"
+                  :to="userLink(row)"
+                  title="查看这位分析师在当前时间窗内的调用明细"
+                >
+                  {{ row.calls }}
+                </router-link>
+                <span v-else>{{ row.calls }}</span>
+              </template>
+            </el-table-column>
             <el-table-column label="成功率" width="86" align="right">
               <template #default="{ row }">{{ formatPct(row.ok_rate) }}</template>
             </el-table-column>
@@ -89,7 +108,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-import type { ClientAnalystsResp } from '../../../api/analytics'
+import type { ClientAnalystsResp, TopAnalyst } from '../../../api/analytics'
+import { auditLink, type AuditDrill } from '../../../utils/auditLink'
 import EChart from '../../../components/EChart.vue'
 import PanelCard from '../../../components/PanelCard.vue'
 import { exportCsv } from '../../../composables/useListView'
@@ -101,7 +121,11 @@ import { formatDate, formatDateTime, formatPct } from '../../../utils/format'
 const props = defineProps<{
   data: ClientAnalystsResp | null
   state: PanelState
+  drill: AuditDrill | null
 }>()
+
+const userLink = (row: TopAnalyst) =>
+  auditLink({ ...props.drill!, token_hash: row.token_hash ?? undefined })
 
 defineEmits<{ retry: [] }>()
 

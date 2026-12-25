@@ -1,4 +1,4 @@
-"""管理后台 Pydantic schemas。PRD §9.3。"""
+"""管理后台 Pydantic schemas。"""
 from __future__ import annotations
 
 import re
@@ -35,6 +35,16 @@ class CreateTokenReq(BaseModel):
     expires_in_days: int | None = 90
 
 
+class TokenInstallChannel(BaseModel):
+    """随 token 明文一起返回的安装渠道：前端据此拼「可转发的安装文案」。"""
+
+    channel: str
+    label: str
+    install_doc_url: str | None = Field(
+        None, description="None=未配 gateway_url 或该渠道安装说明尚未构建"
+    )
+
+
 class CreateTokenResp(BaseModel):
     token: str | None
     token_id: int
@@ -43,6 +53,9 @@ class CreateTokenResp(BaseModel):
     role_pack_codes: list[str]
     new_token: bool = Field(
         ..., description="True=新建并展示一次；False=已有 token，仅追加了角色绑定"
+    )
+    install_channels: list[TokenInstallChannel] = Field(
+        default_factory=list, description="仅 new_token=True 时填充"
     )
 
 
@@ -372,12 +385,28 @@ class FeedbackActionReq(BaseModel):
     reason: str | None = None
 
 
+class CandidateEdits(BaseModel):
+    """审批人对单条候选正文的修正；只开放两个自然语言字段（asset_payload 不在页面编辑）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # 长度上限在 feedback_approval_svc._normalize_revision 里按 max(上限, 原文长度) 校验
+    summary: str | None = None
+    diff_or_new: str | None = None
+
+
 class CandidateDecisionReq(BaseModel):
-    """单条候选的终态决策；candidate_id 仅作回显校验（老数据/卡片通道可空）。"""
+    """单条候选的终态决策；candidate_id 仅作回显校验（老数据可空）。
+
+    note / edits 仅在 decision=accept 时有效：审批人对「有价值但不完整 / 不全对」
+    的候选补充说明或修正正文，修订版进素材池，原稿保留在反馈与素材的 original 里。
+    """
 
     candidate_id: str | None = None
     decision: Literal["accept", "reject"]
     reason: str | None = None
+    note: str | None = Field(default=None, max_length=2000)
+    edits: CandidateEdits | None = None
 
 
 class FeedbackResolveReq(BaseModel):
@@ -548,6 +577,7 @@ class CreatePatResp(BaseModel):
     username: str
     label: str | None
     expires_at: datetime | None
+    install_channels: list[TokenInstallChannel] = Field(default_factory=list)
 
 
 class PatListItem(BaseModel):

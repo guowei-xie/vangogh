@@ -14,12 +14,16 @@
       </div>
       <div class="stat-value">{{ item.value }}</div>
       <div v-if="item.sub" class="stat-sub">{{ item.sub }}</div>
+      <router-link v-if="item.to" :to="item.to" class="drill-link stat-link">
+        {{ item.linkText || '查看明细' }} →
+      </router-link>
     </el-card>
   </div>
 </template>
 
 <script setup lang="ts">
 import { InfoFilled } from '@element-plus/icons-vue'
+import type { RouteLocationRaw } from 'vue-router'
 
 /** 运营分析各 Tab 复用的 KPI 卡片行；样式与 Dashboard 的 .kpi-card 保持一致观感。 */
 export interface StatItem {
@@ -29,6 +33,9 @@ export interface StatItem {
   hint?: string
   /** 环比百分比；正数绿、负数红，null/undefined 不显示 */
   delta?: number | null
+  /** 下钻链接（如跳到审计中心的调用明细）；不给就不显示 */
+  to?: RouteLocationRaw
+  linkText?: string
 }
 
 defineProps<{ items: StatItem[] }>()
@@ -93,6 +100,11 @@ function deltaClass(d: number) {
   color: var(--ht-text-placeholder);
   font-size: var(--ht-font-size-xs);
   margin-top: 2px;
+}
+.stat-link {
+  display: inline-block;
+  margin-top: 4px;
+  font-size: var(--ht-font-size-xs);
 }
 .hint-icon {
   font-size: 13px;

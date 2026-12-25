@@ -1,4 +1,5 @@
 <template>
+  <ScopedRolePackAlert noun="相关提案" />
   <ListPageHeader
     title="提案池"
     :total="rows.length"
@@ -183,6 +184,7 @@ import type { AssetWarning } from '../../api/content'
 import { humanizeAxiosError } from '../../api/errorMessages'
 import StatusTag from '../../components/StatusTag.vue'
 import ListPageHeader from '../../components/ListPageHeader.vue'
+import ScopedRolePackAlert from '../../components/ScopedRolePackAlert.vue'
 import BatchBar from '../../components/BatchBar.vue'
 import { formatDateTime } from '../../utils/format'
 import { categoryLabel } from '../../utils/enums'

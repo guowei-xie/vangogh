@@ -100,7 +100,12 @@
             </el-menu-item>
             <el-menu-item v-if="auth.hasPerm('feedback_materials.read')" index="/feedback-materials">
               <el-icon><Collection /></el-icon>
-              <template #title>素材池</template>
+              <template #title>
+                <span class="menu-text">素材池</span>
+                <span v-if="availableMaterialCount > 0" class="ht-nav-badge">
+                  {{ availableMaterialCount > 99 ? '99+' : availableMaterialCount }}
+                </span>
+              </template>
             </el-menu-item>
             <el-menu-item v-if="auth.hasPerm('change_proposals.read')" index="/change-proposals">
               <el-icon><Operation /></el-icon>
@@ -298,6 +303,7 @@ import CommandPalette from '../components/CommandPalette.vue'
 import { useShortcut } from '../composables/useShortcut'
 import { changeProposalApi } from '../api/changeProposals'
 import { feedbackApi } from '../api/feedback'
+import { feedbackMaterialApi } from '../api/feedbackMaterials'
 
 const route = useRoute()
 const router = useRouter()
@@ -362,6 +368,7 @@ useShortcut(['cmd+k', 'ctrl+k'], () => {
 
 const pendingCount = ref(0)
 const pendingFeedbackCount = ref(0)
+const availableMaterialCount = ref(0)
 let pendingTimer: number | null = null
 
 async function refreshPending() {
@@ -390,9 +397,23 @@ async function refreshPendingFeedback() {
   }
 }
 
+async function refreshAvailableMaterials() {
+  if (!auth.hasPerm('feedback_materials.read')) {
+    availableMaterialCount.value = 0
+    return
+  }
+  try {
+    const items = await feedbackMaterialApi.list({ status: 'available' })
+    availableMaterialCount.value = items.length
+  } catch {
+    // 静默：未登录或权限不足时不打扰用户
+  }
+}
+
 function refreshAll() {
   void refreshPending()
   void refreshPendingFeedback()
+  void refreshAvailableMaterials()
 }
 
 function goPending() {

@@ -21,6 +21,7 @@ async def list_feedback_materials(
     status: str | None = Query(default=None),
     target_kind: str | None = Query(default=None),
     limit: int | None = Query(default=None, ge=1, le=200),
+    reviewer_revised: bool | None = Query(default=None),
     session: AsyncSession = SESSION_DEP,
     principal: AdminPrincipal = _FM_READ,
 ):
@@ -29,6 +30,7 @@ async def list_feedback_materials(
         status=status,
         target_kind=target_kind,
         limit=limit,
+        reviewer_revised=reviewer_revised,
         scope_role_pack_id=principal.scoped_role_pack_id,
     )
 

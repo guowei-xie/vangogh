@@ -131,6 +131,14 @@
 
   <el-divider />
 
+  <el-alert
+    v-if="handoffRolePacks.length && !actionDisabled"
+    type="warning"
+    :closable="false"
+    show-icon
+    :title="`该提案同时影响其它角色包（${handoffRolePacks.join('、')}），应用与拒绝需移交全量视角运营；你仍可添加修订。`"
+    style="margin-top: 12px"
+  />
   <el-form inline label-width="80px" style="margin-top: 12px">
     <el-form-item>
       <el-button
@@ -142,7 +150,7 @@
       </el-button>
       <el-button
         type="danger"
-        :disabled="actionDisabled || !canWrite"
+        :disabled="actionDisabled || !canWrite || handoffRolePacks.length > 0"
         style="margin-left: 8px"
         @click="onReject"
       >
@@ -221,8 +229,19 @@ const selectedRevision = computed<ProposalRevision | null>(() => {
   return detail.value.revisions.find((r) => r.id === selectedId.value) ?? null
 })
 
+// 角色运营（绑定了角色包）对「还影响其它角色包」的提案只能参与、不能落地：
+// 这里列出那些其它角色包的名字，非空时置灰应用 / 拒绝并给出移交提示。服务端同样会拦（SCOPE_DENIED）。
+const handoffRolePacks = computed<string[]>(() => {
+  const own = auth.scopedRolePack
+  if (!own) return []
+  return (detail.value?.affected_role_packs ?? [])
+    .filter((rp) => rp.id !== own.id)
+    .map((rp) => rp.name)
+})
+
 const canApply = computed(() => {
   if (!canWrite.value || actionDisabled.value || !selectedRevision.value) return false
+  if (handoffRolePacks.value.length > 0) return false
   return selectedRevision.value.source !== 'candidate'
 })
 

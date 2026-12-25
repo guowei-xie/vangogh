@@ -63,7 +63,7 @@
     </el-tooltip>
   </h3>
   <CandidateGroupList
-    :candidates="(detail?.candidates ?? []) as Candidate[]"
+    :candidates="displayCandidates"
     group-by="category"
     empty-hint="本批反馈无候选改动"
   >
@@ -82,9 +82,64 @@
           size="small"
           class="reject-reason"
         />
+        <template v-else>
+          <el-button link type="primary" size="small" @click="toggleRevision(index)">
+            {{ revisionOpen[index] ? '收起修正' : '修正 / 补充' }}
+          </el-button>
+          <el-tag v-if="isEdited(index)" type="warning" size="small">已修正</el-tag>
+          <el-tag v-else-if="noteOf(index)" type="primary" size="small">有审批说明</el-tag>
+        </template>
+      </div>
+      <!-- 采纳时的修正区：修订版进素材池，下游 Agent 以此为准；原稿保留可对照 -->
+      <div
+        v-if="isPending && canWrite && decisions[index] === 'accept' && revisionOpen[index]"
+        class="revision-panel"
+      >
+        <div class="text-muted revision-hint">
+          反馈有价值但不完整或不全对时，在这里补充说明或直接改正文；提交后素材池存修订版，下游生成提案时以你的修正为准。
+        </div>
+        <el-form label-position="top" size="small">
+          <el-form-item label="审批说明（补充 / 纠错意见，可选）">
+            <el-input
+              v-model="revisions[index].note"
+              type="textarea"
+              :autosize="{ minRows: 2, maxRows: 6 }"
+              maxlength="2000"
+              show-word-limit
+              placeholder="例：口径应按支付时间而非下单时间；第 2 点不成立，不要改"
+            />
+          </el-form-item>
+          <el-form-item label="概要">
+            <el-input v-model="revisions[index].summary" :maxlength="maxLenOf(index, 'summary')" />
+          </el-form-item>
+          <el-form-item label="改动内容">
+            <PlainTextarea
+              v-model="revisions[index].diff_or_new"
+              :min-rows="4"
+              :max-rows="16"
+              :maxlength="maxLenOf(index, 'diff_or_new')"
+            />
+          </el-form-item>
+        </el-form>
+        <div class="revision-actions">
+          <el-alert
+            v-if="hasAssetPayload(index)"
+            type="info"
+            :closable="false"
+            show-icon
+            title="该候选含结构化资产（不可在此编辑），生成提案时会以你修正后的正文为准重组"
+          />
+          <el-button
+            size="small"
+            :disabled="!isEdited(index)"
+            @click="restoreOriginal(index)"
+          >
+            恢复原文
+          </el-button>
+        </div>
       </div>
       <!-- 已处理且有逐条明细：展示决策结果 -->
-      <div v-else-if="decisionOf(index)" class="decision-row">
+      <div v-if="!isPending && decisionOf(index)" class="decision-row">
         <el-tag
           :type="decisionOf(index)!.decision === 'accept' ? 'success' : 'info'"
           size="small"
@@ -93,6 +148,9 @@
         </el-tag>
         <span v-if="decisionOf(index)!.reason" class="decision-reason">
           原因：{{ decisionOf(index)!.reason }}
+        </span>
+        <span v-if="decisionOf(index)!.revised" class="decision-reason">
+          审批人已修正，上方为修订版
         </span>
       </div>
     </template>
@@ -111,7 +169,8 @@
           placement="top"
         >
           <el-button type="primary" :disabled="!canWrite" @click="onSubmitClick">
-            提交决策（采纳 {{ acceptCount }} · 忽略 {{ rejectCount }}）
+            提交决策（采纳 {{ acceptCount }} · 忽略 {{ rejectCount
+            }}{{ revisedCount ? ` · 修正 ${revisedCount}` : '' }}）
           </el-button>
         </el-tooltip>
       </el-form-item>
@@ -134,12 +193,18 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { feedbackApi, isPartialAccepted, type FeedbackDetail } from '../../api/feedback'
+import {
+  feedbackApi,
+  isPartialAccepted,
+  type CandidateEdits,
+  type FeedbackDetail,
+} from '../../api/feedback'
 import { QuestionFilled, Share } from '@element-plus/icons-vue'
 import StatusTag from '../../components/StatusTag.vue'
 import MarkdownView from '../../components/MarkdownView.vue'
 import PipelineSideDrawer from '../../components/PipelineSideDrawer.vue'
 import CandidateGroupList, { type Candidate } from '../../components/CandidateGroupList.vue'
+import PlainTextarea from '../../components/PlainTextarea.vue'
 import { formatDateTime, formatRolePack } from '../../utils/format'
 import { confirmDanger } from '../../utils/confirmDanger'
 import { useAuthStore } from '../../stores/auth'
@@ -153,6 +218,14 @@ const reason = ref('')
 // 逐条决策状态，键为候选在原始数组中的下标
 const decisions = ref<Record<number, 'accept' | 'reject'>>({})
 const rejectReasons = ref<Record<number, string>>({})
+// 采纳时的修正草稿：预填原文；切到忽略时保留草稿但提交不发送
+interface RevisionDraft {
+  note: string
+  summary: string
+  diff_or_new: string
+}
+const revisions = ref<Record<number, RevisionDraft>>({})
+const revisionOpen = ref<Record<number, boolean>>({})
 
 const decisionOptions = [
   { label: '采纳', value: 'accept' },
@@ -179,6 +252,85 @@ const rejectCount = computed(
   () => (detail.value?.candidates?.length ?? 0) - acceptCount.value,
 )
 
+function originalOf(index: number): Candidate {
+  return ((detail.value?.candidates ?? [])[index] ?? {}) as Candidate
+}
+
+const EDITABLE_FIELDS = { summary: '概要', diff_or_new: '改动内容' } as const
+type EditableField = keyof typeof EDITABLE_FIELDS
+// 与后端 REVISION_MAX_LEN 一致；原文更长时以原文长度为准
+const REVISION_MAX_LEN: Record<EditableField, number> = { summary: 2000, diff_or_new: 20000 }
+
+// 老数据 / 异常客户端可能把正文存成非字符串，统一转成文本，避免 .trim() 崩页
+function asText(v: unknown): string {
+  if (v == null) return ''
+  return typeof v === 'string' ? v : JSON.stringify(v, null, 2)
+}
+
+function origText(index: number, f: EditableField): string {
+  return asText(originalOf(index)[f])
+}
+
+function maxLenOf(index: number, f: EditableField): number {
+  return Math.max(REVISION_MAX_LEN[f], origText(index, f).length)
+}
+
+// 每条候选相对原文的改动（去首尾空白后相同视为未改，与后端口径一致），模板与提交共用一份
+const editsByIndex = computed(() => {
+  const out: Record<number, CandidateEdits> = {}
+  for (const [k, r] of Object.entries(revisions.value)) {
+    const edits: CandidateEdits = {}
+    for (const f of Object.keys(EDITABLE_FIELDS) as EditableField[]) {
+      if (r[f].trim() !== origText(Number(k), f).trim()) edits[f] = r[f]
+    }
+    out[Number(k)] = edits
+  }
+  return out
+})
+
+function editsOf(index: number): CandidateEdits {
+  return editsByIndex.value[index] ?? {}
+}
+
+function noteOf(index: number): string {
+  return revisions.value[index]?.note.trim() ?? ''
+}
+
+function isEdited(index: number): boolean {
+  return Object.keys(editsOf(index)).length > 0
+}
+
+function hasAssetPayload(index: number): boolean {
+  return originalOf(index).asset_payload != null
+}
+
+function toggleRevision(index: number) {
+  revisionOpen.value[index] = !revisionOpen.value[index]
+}
+
+function restoreOriginal(index: number) {
+  const r = revisions.value[index]
+  r.summary = origText(index, 'summary')
+  r.diff_or_new = origText(index, 'diff_or_new')
+}
+
+const revisedCount = computed(
+  () =>
+    Object.keys(revisions.value).filter(
+      (k) =>
+        decisions.value[Number(k)] === 'accept' &&
+        (isEdited(Number(k)) || !!noteOf(Number(k))),
+    ).length,
+)
+
+// 已处理反馈用后端合成的修订版（与素材池同形，见 feedback_approval_svc.display_candidates）
+const displayCandidates = computed<Candidate[]>(
+  () =>
+    ((isPending.value ? detail.value?.candidates : detail.value?.display_candidates) ??
+      detail.value?.candidates ??
+      []) as Candidate[],
+)
+
 const decisionByIndex = computed(
   () => new Map((detail.value?.candidate_decisions ?? []).map((d) => [d.index, d])),
 )
@@ -197,13 +349,31 @@ async function load() {
   detail.value = null
   reason.value = ''
   detail.value = await feedbackApi.get(id.value)
-  // 默认全部采纳，与飞书卡片 checker 默认全勾一致
+  // 默认全部采纳
   const init: Record<number, 'accept' | 'reject'> = {}
   ;(detail.value.candidates ?? []).forEach((_, i) => {
     init[i] = 'accept'
   })
   decisions.value = init
   rejectReasons.value = {}
+  const drafts: Record<number, RevisionDraft> = {}
+  ;((detail.value.candidates ?? []) as Candidate[]).forEach((c, i) => {
+    drafts[i] = { note: '', summary: asText(c.summary), diff_or_new: asText(c.diff_or_new) }
+  })
+  revisions.value = drafts
+  revisionOpen.value = {}
+}
+
+function emptyEditField(): string | null {
+  for (const [k, v] of Object.entries(decisions.value)) {
+    if (v !== 'accept') continue
+    const edits = editsOf(Number(k))
+    for (const f of Object.keys(EDITABLE_FIELDS) as EditableField[]) {
+      if (edits[f] !== undefined && !edits[f]!.trim())
+        return `第 ${Number(k) + 1} 条候选的${EDITABLE_FIELDS[f]}`
+    }
+  }
+  return null
 }
 
 function confirmMetaFor(accepts: number, total: number) {
@@ -258,7 +428,23 @@ async function onRevertClick() {
 
 async function onSubmitClick() {
   const candidates = detail.value?.candidates ?? []
-  const ok = await confirmDanger(confirmMetaFor(acceptCount.value, candidates.length))
+  const empty = emptyEditField()
+  if (empty) {
+    ElMessage.warning(`${empty}不能改为空；不需要这条请选择忽略`)
+    return
+  }
+  const meta = confirmMetaFor(acceptCount.value, candidates.length)
+  const ok = await confirmDanger(
+    revisedCount.value
+      ? {
+          ...meta,
+          content: [
+            meta.content,
+            `其中 ${revisedCount.value} 条带审批人修正 / 说明：素材池存修订版，原稿保留可对照。`,
+          ],
+        }
+      : meta,
+  )
   if (!ok) return
   try {
     const r = await feedbackApi.resolve(
@@ -270,6 +456,12 @@ async function onSubmitClick() {
           decisions.value[i] === 'reject'
             ? rejectReasons.value[i] || null
             : null,
+        ...(decisions.value[i] === 'accept'
+          ? {
+              note: noteOf(i) || null,
+              edits: isEdited(i) ? editsOf(i) : null,
+            }
+          : {}),
       })),
       reason.value || undefined,
     )
@@ -331,6 +523,24 @@ watch(id, load)
   margin-top: 10px;
   padding-top: 8px;
   border-top: 1px dashed var(--el-border-color-lighter);
+}
+.revision-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: var(--el-fill-color-lighter);
+  border-radius: 4px;
+}
+.revision-hint {
+  margin-bottom: 8px;
+}
+.revision-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  justify-content: flex-end;
+}
+.revision-actions .el-alert {
+  flex: 1;
 }
 .reject-reason {
   width: 260px;

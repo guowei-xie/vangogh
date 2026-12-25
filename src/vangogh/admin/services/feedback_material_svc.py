@@ -31,6 +31,29 @@ def _candidate_target_kinds(candidates: list[dict[str, Any]] | None) -> list[str
     return out
 
 
+# 审批人修正的保留字段：只能由 feedback_approval_svc.revised_candidate 在采纳时写入；
+# 提交侧（submit_feedback）与入素材池前一律剥掉，防止提交人伪造「经审批人修正」。
+REVIEWER_KEYS = ("reviewer_edited", "reviewer_note", "reviewed_by", "original")
+
+
+def strip_reviewer_keys(cand: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in cand.items() if k not in REVIEWER_KEYS}
+
+
+def _reviewer_stats(candidates: list[dict[str, Any]] | None) -> tuple[int, bool]:
+    """(经审批人修正正文的候选数, 是否带审批说明)；字段由 feedback_approval_svc.revised_candidate 写入。"""
+    cands = [c for c in candidates or [] if isinstance(c, dict)]
+    return (
+        sum(1 for c in cands if c.get("reviewer_edited")),
+        any(c.get("reviewer_note") for c in cands),
+    )
+
+
+def _is_reviewer_revised(row: FeedbackMaterial) -> bool:
+    revised, has_note = _reviewer_stats(row.candidates_json)
+    return revised > 0 or has_note
+
+
 def _matches_target_kind(row: FeedbackMaterial, target_kind: str | None) -> bool:
     if not target_kind:
         return True
@@ -43,6 +66,7 @@ def _serialize_material(
     names: dict[str, str],
 ) -> dict[str, Any]:
     rp = (rp_by_id or {}).get(row.role_pack_id or 0)
+    revised_count, has_note = _reviewer_stats(row.candidates_json)
     return {
         "id": row.id,
         "source_feedback_id": row.source_feedback_id,
@@ -53,6 +77,9 @@ def _serialize_material(
         "status": row.status,
         "candidate_count": len(row.candidates_json or []),
         "target_kinds": _candidate_target_kinds(row.candidates_json),
+        # 运营 skill 扫素材池时靠这两个字段发现「经审批人修正 / 补充」的素材
+        "reviewer_revised_count": revised_count,
+        "has_reviewer_note": has_note,
         "session_scenario": row.session_scenario,
         "expected_outcome": row.expected_outcome,
         "consume_count": row.consume_count,
@@ -108,15 +135,21 @@ async def create_from_feedback(
             .limit(1)
         )
     ).scalars().first()
+    new_candidates = (
+        candidates
+        if candidates is not None
+        else [strip_reviewer_keys(c) for c in feedback.candidates_json or []]
+    )
     if existing is not None:
+        # 命中只发生在素材被 restore 回 available 后再次采纳：本轮决策（含审批人修正）
+        # 必须覆盖旧候选，否则新修正进不了素材池。
+        existing.candidates_json = new_candidates
         return existing, False
     row = FeedbackMaterial(
         source_feedback_id=feedback.id,
         batch_id=feedback.batch_id,
         role_pack_id=feedback.role_pack_id,
-        candidates_json=(
-            candidates if candidates is not None else feedback.candidates_json or []
-        ),
+        candidates_json=new_candidates,
         session_scenario=feedback.session_scenario,
         expected_outcome=feedback.expected_outcome,
         status="available",
@@ -133,7 +166,9 @@ async def list_materials(
     target_kind: str | None = None,
     limit: int | None = None,
     scope_role_pack_id: int | None = None,
+    reviewer_revised: bool | None = None,
 ) -> list[dict[str, Any]]:
+    """reviewer_revised=True 只看经审批人修正 / 补充说明的素材，False 只看未修正的，None 不过滤。"""
     if status and status not in MATERIAL_STATUSES:
         raise VangoghError(
             "FM_BAD_STATUS",
@@ -154,7 +189,12 @@ async def list_materials(
     if scope_role_pack_id is not None:
         stmt = stmt.where(FeedbackMaterial.role_pack_id == scope_role_pack_id)
     rows = (await session.execute(stmt)).scalars().all()
-    visible = [r for r in rows if _matches_target_kind(r, target_kind)]
+    visible = [
+        r
+        for r in rows
+        if _matches_target_kind(r, target_kind)
+        and (reviewer_revised is None or _is_reviewer_revised(r) == reviewer_revised)
+    ]
     rp_by_id = await _role_pack_lookup(
         session, {r.role_pack_id for r in visible if r.role_pack_id}
     )

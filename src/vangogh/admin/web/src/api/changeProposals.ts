@@ -51,6 +51,9 @@ export interface ProposalDetail
   extends Omit<ProposalListItem, 'revision_count' | 'latest_revision' | 'selected_revision_source'> {
   base_payload: Record<string, unknown> | null
   revisions: ProposalRevision[]
+  // 该提案影响的角色包（按当前生效版本的引用计算）；globally_scoped=true 表示全局资产。
+  affected_role_packs?: { id: number; code: string; name: string }[]
+  globally_scoped?: boolean
 }
 
 export interface AddRevisionReq {

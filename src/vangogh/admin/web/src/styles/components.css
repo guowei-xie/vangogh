@@ -214,3 +214,13 @@
   font-family: var(--ht-font-mono);
   font-size: var(--ht-font-size-xs);
 }
+
+/* 看板数字下钻到明细的链接：平时像普通数字，悬停才露出可点 */
+.drill-link {
+  color: var(--el-color-primary);
+  text-decoration: none;
+  font-variant-numeric: tabular-nums;
+}
+.drill-link:hover {
+  text-decoration: underline;
+}

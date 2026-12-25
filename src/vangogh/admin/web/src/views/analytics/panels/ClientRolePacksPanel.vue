@@ -44,7 +44,19 @@
             </div>
           </template>
         </el-table-column>
-        <el-table-column prop="calls" label="调用数" width="100" align="right" sortable />
+        <el-table-column prop="calls" label="调用数" width="100" align="right" sortable>
+          <template #default="{ row }">
+            <router-link
+              v-if="props.drill"
+              class="drill-link"
+              :to="auditLink({ ...props.drill, role_code: row.role_code })"
+              title="查看该角色包在当前时间窗内的调用明细"
+            >
+              {{ row.calls }}
+            </router-link>
+            <span v-else>{{ row.calls }}</span>
+          </template>
+        </el-table-column>
         <el-table-column label="成功率" width="100" align="right">
           <template #default="{ row }">{{ formatPct(row.ok_rate) }}</template>
         </el-table-column>
@@ -106,6 +118,7 @@ import PanelCard from '../../../components/PanelCard.vue'
 import { sectionStateOf, type PanelState } from '../../../composables/usePanelState'
 import { exportCsv } from '../../../composables/useListView'
 import { baseAxisOption, chartSplitColor } from '../../../utils/chartTheme'
+import { auditLink, type AuditDrill } from '../../../utils/auditLink'
 import { formatDateTime, formatMs, formatNum, formatPct } from '../../../utils/format'
 
 const props = defineProps<{
@@ -113,6 +126,7 @@ const props = defineProps<{
   state: PanelState
   /** 概览的汇总，用来解释「本表合计为什么比总调用少」 */
   summary?: ClientSummary | null
+  drill: AuditDrill | null
 }>()
 
 defineEmits<{ retry: [] }>()

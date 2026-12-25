@@ -23,13 +23,50 @@ export interface AuditLogItem {
   ts: string
 }
 
-export interface AuditQuery {
+/** 调用明细与汇总共用的筛选条件，与后端 routes/audit.AuditFilter 同名。 */
+export interface AuditFilterQuery {
   token_hash?: string
-  role_pack_code?: string
+  role_code?: string
+  tool?: string
   table?: string
+  ok?: boolean
+  slow?: boolean
+  source?: SubmitterSource
   from?: string
   to?: string
+}
+
+export interface AuditQuery extends AuditFilterQuery {
   limit?: number
+  offset?: number
+}
+
+export interface AuditPage {
+  items: AuditLogItem[]
+  total: number
+  /** 筛选里那个 token 对应的分析师名，供筛选标签显示 */
+  token_label: string | null
+}
+
+export interface DigestBucket {
+  key: string
+  calls: number
+}
+
+export interface AuditDigest {
+  calls: number
+  ok_calls: number
+  slow_calls: number
+  users: number
+  first_ts: string | null
+  last_ts: string | null
+  by_tool: DigestBucket[]
+  by_role: DigestBucket[]
+  by_err: DigestBucket[]
+  by_template: DigestBucket[]
+  by_table: DigestBucket[]
+  /** true = 常用表只统计了最近一部分调用 */
+  tables_sampled: boolean
 }
 
 export interface OpsSummaryResp {
@@ -55,9 +92,11 @@ export interface OpsSummaryQuery {
 
 export const auditApi = {
   query: (q: AuditQuery) =>
-    client
-      .get<AuditLogItem[]>('/audit', { params: q })
-      .then((r) => r.data),
+    client.get<AuditPage>('/audit', { params: q }).then((r) => r.data),
+
+  /** 明细顶部的汇总，筛选条件与 query 完全一致。 */
+  digest: (q: AuditFilterQuery) =>
+    client.get<AuditDigest>('/audit/digest', { params: q }).then((r) => r.data),
 
   /** 运营动作概览。它从分析看板搬来这里——运营自己做了什么是审计，不是用量。 */
   summary: (q: OpsSummaryQuery) =>

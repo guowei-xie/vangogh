@@ -229,23 +229,18 @@
     </template>
   </el-dialog>
 
-  <el-dialog v-model="secretOpen" title="令牌已签发（仅显示一次）" width="480" :close-on-click-modal="false">
-    <el-alert
-      type="warning"
-      :closable="false"
-      show-icon
-      title="请立即复制保存。关闭后无法再次查看，遗失需重新签发。"
-      style="margin-bottom: 12px"
-    />
-    <el-input v-model="secret" readonly>
-      <template #append>
-        <el-button @click="copySecret">复制</el-button>
-      </template>
-    </el-input>
-    <template #footer>
-      <el-button type="primary" @click="closeSecret">我已保存</el-button>
-    </template>
-  </el-dialog>
+  <TokenSecretDialog
+    :model-value="secretOpen"
+    title="令牌已签发（仅显示一次）"
+    :token="secret"
+    :token-id="secretId"
+    id-label="令牌 ID"
+    user-label-name="账号"
+    :user-label="detail?.username ?? ''"
+    :install-channels="secretChannels"
+    :build-message="buildPatInstallMessage"
+    @saved="closeSecret"
+  />
 </template>
 
 <script setup lang="ts">
@@ -258,7 +253,9 @@ import { adminTokensApi, type PatListItem } from '../../api/adminTokens'
 import { useAuthStore } from '../../stores/auth'
 import { formatDateTime } from '../../utils/format'
 import { confirmDanger } from '../../utils/confirmDanger'
-import { copyText } from '../../utils/clipboard'
+import TokenSecretDialog from '../tokens/TokenSecretDialog.vue'
+import { buildPatInstallMessage } from '../tokens/installMessage'
+import type { TokenInstallChannel } from '../../api/tokens'
 
 const route = useRoute()
 const auth = useAuthStore()
@@ -341,6 +338,8 @@ const issueForm = reactive<{ label: string; expires_in_days: number | undefined 
 })
 const secretOpen = ref(false)
 const secret = ref('')
+const secretId = ref<number | null>(null)
+const secretChannels = ref<TokenInstallChannel[]>([])
 
 async function load() {
   detail.value = await adminUsersApi.get(id)
@@ -375,6 +374,8 @@ async function doIssue() {
     })
     issueOpen.value = false
     secret.value = resp.token
+    secretId.value = resp.id
+    secretChannels.value = resp.install_channels ?? []
     secretOpen.value = true
     await loadPats()
   } finally {
@@ -382,18 +383,10 @@ async function doIssue() {
   }
 }
 
-async function copySecret() {
-  try {
-    await copyText(secret.value)
-    ElMessage.success('已复制')
-  } catch {
-    ElMessage.warning('复制失败，请手动选择复制')
-  }
-}
-
 function closeSecret() {
   secretOpen.value = false
   secret.value = ''
+  secretChannels.value = []
 }
 
 async function onRevoke(row: PatListItem) {

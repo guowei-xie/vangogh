@@ -13,6 +13,10 @@ export interface FeedbackMaterialListItem {
   status: FeedbackMaterialStatus
   candidate_count: number
   target_kinds: string[]
+  /** 经审批人修正正文的候选数（老后台无此字段） */
+  reviewer_revised_count?: number
+  /** 是否带审批人补充说明 */
+  has_reviewer_note?: boolean
   session_scenario: string | null
   expected_outcome: string | null
   consume_count: number

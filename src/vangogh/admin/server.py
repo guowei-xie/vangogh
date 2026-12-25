@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -41,8 +40,8 @@ from vangogh.admin.routes import (
 from vangogh.admin.routes import (
     session as session_route,
 )
-from vangogh.admin.services import lark_card_consumer, remote_source_svc
-from vangogh.common import bg_tasks
+from vangogh.admin.services import remote_source_svc
+from vangogh.common import bg_tasks, business_store
 from vangogh.common.config import get_config
 from vangogh.common.errors import VangoghError
 from vangogh.common.logging import setup_logging
@@ -52,8 +51,6 @@ from vangogh.common.logging import setup_logging
 async def _lifespan(_app: FastAPI):
     cfg = get_config()
     setup_logging(cfg.logging.level)
-    # 飞书卡片回调消费（WS 长连接，daemon 线程）；未启用/凭据缺失时内部自行跳过
-    lark_card_consumer.maybe_start(asyncio.get_running_loop())
     # 远程数据源已登记表的结构周期重同步（admin 单进程，只在这里起，gateway 不跑）
     for code, src in cfg.data_sources.items():
         if src.enabled and src.auto_sync_interval_min > 0:
@@ -61,6 +58,7 @@ async def _lifespan(_app: FastAPI):
                 remote_source_svc.run_auto_sync_loop(code, src.auto_sync_interval_min)
             )
     yield
+    await business_store.close_pools()
 
 
 app = FastAPI(title="vangogh Admin", version="0.1.0", lifespan=_lifespan)
@@ -161,6 +159,12 @@ if _WEB_DIST.exists():
     @app.get("/admin", include_in_schema=False)
     @app.get("/admin/{full_path:path}", include_in_schema=False)
     async def _spa(full_path: str = "") -> FileResponse:
+        # public/ 下的根级静态文件（favicon.svg / favicon.ico / apple-touch-icon.png）
+        # 构建后落在 dist 根目录；只认 dist 根目录内的真实文件，其余一律回 SPA 入口
+        if full_path and "/" not in full_path:
+            candidate = (_WEB_DIST / full_path).resolve()
+            if candidate.parent == _WEB_DIST.resolve() and candidate.is_file():
+                return FileResponse(candidate)
         return FileResponse(_WEB_DIST / "index.html")
 
 

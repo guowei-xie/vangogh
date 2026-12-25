@@ -65,7 +65,7 @@ const emit = defineEmits<{
 }>()
 
 const { keyword, filteredRows, reset } = useListView(toRef(props, 'options'), {
-  searchAccessor: (t) => `${t.name} ${t.schema} ${t.source_code ?? 'DuckDB'} ${t.description ?? ''}`,
+  searchAccessor: (t) => `${t.name} ${t.schema} ${t.source_code ?? '本地业务库'} ${t.description ?? ''}`,
 })
 const { tableRef, selected, onSelectionChange, clearSelection } = useTableSelection<TableListItem>()
 

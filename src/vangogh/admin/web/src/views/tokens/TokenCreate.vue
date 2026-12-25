@@ -42,28 +42,15 @@
     </el-form>
   </el-card>
 
-  <el-dialog
-    v-model="showSecret"
+  <TokenSecretDialog
+    :model-value="showSecret"
     title="Token 明文（仅展示一次）"
-    width="540"
-    :close-on-click-modal="false"
-    :show-close="false"
-  >
-    <el-alert
-      title="此 token 只显示一次，关闭后无法找回。请妥善保管。"
-      type="warning"
-      :closable="false"
-      style="margin-bottom: 12px"
-    />
-    <div class="json-block">{{ result?.token }}</div>
-    <div style="margin-top: 12px; color: #909399; font-size: 12px">
-      token_id = {{ result?.token_id }} ｜ user_label = {{ result?.user_label }}
-    </div>
-    <template #footer>
-      <el-button @click="copyToken">复制</el-button>
-      <el-button type="primary" @click="confirmSaved">我已保存</el-button>
-    </template>
-  </el-dialog>
+    :token="result?.token ?? ''"
+    :token-id="result?.token_id"
+    :user-label="result?.user_label ?? ''"
+    :install-channels="result?.install_channels ?? []"
+    @saved="confirmSaved"
+  />
 </template>
 
 <script setup lang="ts">
@@ -73,7 +60,7 @@ import type { FormInstance, FormRules } from 'element-plus'
 import { ElMessage } from 'element-plus'
 import { tokensApi, type CreateTokenResp } from '../../api/tokens'
 import { rolePacksApi, type RolePackListItem } from '../../api/rolePacks'
-import { copyText } from '../../utils/clipboard'
+import TokenSecretDialog from './TokenSecretDialog.vue'
 
 const router = useRouter()
 const formRef = ref<FormInstance>()
@@ -125,16 +112,6 @@ async function submit() {
     showSecret.value = true
   } finally {
     loading.value = false
-  }
-}
-
-async function copyToken() {
-  if (!result.value?.token) return
-  try {
-    await copyText(result.value.token)
-    ElMessage.success('已复制到剪贴板')
-  } catch {
-    ElMessage.error('复制失败，请手动选中文本复制')
   }
 }
 

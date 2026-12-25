@@ -1,4 +1,4 @@
-// 状态枚举集中映射：见 PRD §5.5.2 与 docs/优化路线图.md 附录 A
+// 状态枚举集中映射：见 与 docs/优化路线图.md 附录 A
 // kind 区分语义不同的状态体系，避免角色包"released" 与内容资产"active" 混用
 
 export type StatusKind =
