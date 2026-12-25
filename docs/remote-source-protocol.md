@@ -1,6 +1,6 @@
 # 远程数据源协议（SQL-over-HTTP）
 
-> 除了本地 DuckDB，vangogh 网关还能把查询转发给**远程 SQL 数据源**。只要一个 HTTP 服务实现了本文描述的 4 个接口，就可以作为数据源接入。
+> 除了本地业务库，vangogh 网关还能把查询转发给**远程 SQL 数据源**。只要一个 HTTP 服务实现了本文描述的 4 个接口，就可以作为数据源接入。
 >
 > 网关侧实现位于 `src/vangogh/gateway/remote_source.py`（执行器），后台侧位于 `src/vangogh/admin/services/remote_source_svc.py`（健康检查、结构对比、元数据同步）。本文与代码不一致时，以代码为准。
 
@@ -36,7 +36,7 @@ auto_sync_interval_min = 60    # admin 定期重同步已登记表结构的周�
 |---|---|
 | 鉴权 | 每个请求都带 `Authorization: Bearer <api_key>` |
 | 编码 | 请求和响应都是 JSON（UTF-8） |
-| SQL 方言 | **DuckDB 方言**。网关在本地做完 ACL 校验和受限表重写后再转发，转发出去的 SQL 可能带有 `SELECT * EXCLUDE (...)` 子查询和已注入的 `LIMIT` |
+| SQL 方言 | 默认 **DuckDB 方言**，可用 `[data_source.<code>] dialect` 声明为其他 sqlglot 方言，必须与远端真实方言一致。网关在本地做完 ACL 校验和受限表重写后再转发，转发出去的 SQL 可能带有 `SELECT * EXCLUDE (...)` 子查询和已注入的 `LIMIT` |
 | 序列化 | 网关原样透传，不做转换。建议远端把 DECIMAL 序列化为字符串，把日期和时间序列化为 ISO 字符串 |
 | 重试 | 网关**不会自动重试**。429 由上层按 `Retry-After` 退避 |
 | 响应体大小 | 网关先看 `Content-Length`，再在流式读取时累计字节数，超过 `max_response_mb` 即判失败 |
@@ -166,7 +166,7 @@ auto_sync_interval_min = 60    # admin 定期重同步已登记表结构的周�
 ## 5. 路由与安全语义
 
 - **按表路由**：SQL 通过本地 `validate_sql` 后，网关根据所引用表的 `tables_meta.source_code` 决定发往哪里：
-  - 全部是本地表（`source_code` 为 NULL）→ 本地 DuckDB；
+  - 全部是本地表（`source_code` 为 NULL）→ 本地业务库；
   - 全部属于同一个远程源 → 整条 SQL 转发到该源的 `/query`；
   - 同时引用了多个数据源 → `CROSS_SOURCE_JOIN`（400），需要拆成两次查询。
 - **防护不减层**：
@@ -205,6 +205,6 @@ auto_sync_interval_min = 60    # admin 定期重同步已登记表结构的周�
 ## 7. 实现建议
 
 - 自己实现一套只读防护：仅允许 SELECT、按应用做表 ACL、强制 LIMIT。网关的防护在前，但远端不要依赖它。
-- 使用 DuckDB 方言，或者至少兼容 `SELECT * EXCLUDE (...)`。否则配置了禁列或行过滤的角色在查询远程表时会失败。
+- 使用 DuckDB 方言，或者至少兼容 `SELECT * EXCLUDE (...)`；用其他方言时在配置里声明 `dialect`。否则配置了禁列或行过滤的角色在查询远程表时会失败。
 - 返回稳定的 `request_id`，方便和网关审计对账。
 - 在 `meta` 中返回数据截至时间 `as_of` 和仍可能变动的月份 `stale_months`，帮助 agent 正确表述数据的新鲜度。

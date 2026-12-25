@@ -34,7 +34,7 @@
 
 vangogh 的思路如下：
 
-- 在 Claude Code / Codex / openclaw 里用**自然语言**完成数据分析。
+- 在 Claude Code / Codex 里用**自然语言**完成数据分析。
 - 按**岗位角色**自动装载对应的口径、SQL 模板、分析方法和交付工作流（即**角色包**）。
 - 所有业务数据访问都由网关代为执行，网关强制做表/列 ACL、AST 校验和审计。
 - 使用中发现的问题和经验，由客户端子代理提炼成**结构化候选变更**，回流到后台复核。
@@ -49,21 +49,20 @@ vangogh 的思路如下：
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│      用户侧（Claude Code / Codex / openclaw 客户端）               │
+│      用户侧（Claude Code / Codex 客户端）                          │
 │  vangogh 插件壳（薄壳，不含业务知识）                               │
-│    ├─ SessionStart hook：拉角色包 + 注入 preferences               │
-│    ├─ PreToolUse hook：保护 preferences.md / token / cache         │
+│    ├─ SessionStart hook：同步角色包 + 注入角色索引与 preferences   │
 │    ├─ data-collector 子代理：模型自驱的反馈采集                     │
-│    ├─ MCP 配置：指向网关，请求头携带 token                          │
+│    ├─ MCP 配置：指向网关，token 在连接时由 helper 现取              │
 │    └─ ~/.vangogh/：token · cache/<role>.json · preferences.md      │
 └───────────────────────────┬──────────────────────────────────────┘
                             │ HTTPS + Authorization: Bearer <token>
                             ▼
 ┌──────────────────────────────────────────────────────────────────┐
 │           MCP 网关（唯一数据出口）                                  │
-│  工具：list_role_packs · get_role_pack · list_tables ·             │
-│        describe_table · run_template_sql · run_query ·            │
-│        submit_feedback · get_system_agent · … 共 19 个              │
+│  模型可见 7 个：list_role_packs · list_tables · describe_table ·    │
+│        check_role_reachability · run_template_sql · run_query ·   │
+│        submit_feedback；另有 6 个只供插件脚本调用                   │
 │  横切：Token 鉴权 · 表/列 ACL · SQL AST 校验 · 限流 · 审计          │
 │  Transport：REST `POST /mcp/v1/{tool}` + MCP `POST /mcp/v1`        │
 │  对外：/api/v1（数据应用，默认关闭）· /download（插件包）            │
@@ -71,8 +70,8 @@ vangogh 的思路如下：
       │ read_only      │ HTTPS + API key │ 读写
       ▼                ▼                 ▼
 ┌──────────────┐ ┌──────────────┐ ┌────────────────────────────────┐
-│ 业务 DuckDB  │ │ 远程数据源    │ │  平台 MySQL                     │
-│（本地单文件）│ │（SQL-over-   │ │  tokens · role_packs · 资产     │
+│ 业务库（只读）│ │ 远程数据源    │ │  平台 MySQL                     │
+│ DuckDB/MySQL │ │（SQL-over-   │ │  tokens · role_packs · 资产     │
 └──────────────┘ │ HTTP，可选） │ │  feedback · audit_log 等        │
                  └──────────────┘ └────────────────────────────────┘
                                               ▲
@@ -89,7 +88,7 @@ vangogh 的思路如下：
 - **网关代为执行**所有业务 SQL。客户端手里没有数据库凭证，也拿不到数据文件。
 - **单插件壳，角色包由服务端动态下发**：会话启动时按 token 拉取对应角色的 system_prompt、SQL 模板、口径和表清单。
 - **个人习惯文件常驻本地**：与角色包物理分离，覆盖式更新永远不会冲掉个人偏好。
-- **平台数据放 MySQL，业务数据用只读 DuckDB 单文件**。也可以接入远程 SQL-over-HTTP 数据源（见 §10）。
+- **平台数据放 MySQL，业务数据只读**：本地业务库可选 DuckDB 单文件（默认）或 MySQL，由 `[business_db] engine` 决定。也可以接入远程 SQL-over-HTTP 数据源（见 §10）。
 - **表元数据靠 schema 反射**，运营再补中文名、口径和敏感度。
 - **references 三件套**：tables / metrics / methods.md 在 compose 时自动派生，是只读产物。
 - **data-collector 输出结构化候选变更**：复核反馈就是复核 diff。
@@ -104,19 +103,17 @@ vangogh 的思路如下：
 
 ```
 plugins/
-├── _shared/                  # 跨端共享：method invoker / 偏好同步 / MCP 命名 / 自更新 / Windows 兼容
+├── _shared/                  # 跨端共享：method invoker / 偏好同步 / 导出 / 探针 / MCP 命名 / 自更新 / Windows 兼容
 ├── claude-code/vangogh/
-│   ├── plugin.json           # 只含官方字段（name/displayName/version/author/description）
-│   ├── .claude-plugin/marketplace.json
+│   ├── .claude-plugin/       # plugin.json + marketplace.json
 │   ├── hooks/hooks.json      # hooks 走文件分发
-│   ├── hooks/                # session-start.sh / pre-tool-use.sh
-│   ├── .mcp.json             # 连接参数由 ${VANGOGH_GATEWAY_URL} / ${VANGOGH_TOKEN} 注入
-│   ├── agents/data-collector.md
+│   ├── hooks/                # session-start.sh（pre-tool-use.sh 是兼容 0.1.0 的空占位）
+│   ├── .mcp.json             # 地址在打包时写入；token 由 headersHelper 连接时现取
+│   ├── agents/               # data-collector.md 在打包时生成，运行时由网关版本覆盖
 │   ├── commands/             # token-set / ask / collect / doctor / role-status / prefs-* / update
-│   ├── scripts/              # bootstrap.sh / mask_diff.py / append_pref.py / install-desktop.*
+│   ├── scripts/              # bootstrap.sh / commands/ / mcp_headers.sh / collect_stage.py / pref_tune.py / install-desktop.*
 │   └── skills/onboarding-wizard/
-├── codex/vangogh/            # .codex-plugin/plugin.json + hooks / commands / skills / scripts
-└── openclaw/vangogh/         # openclaw.plugin.json + TS 源码（pnpm 构建）
+└── codex/vangogh/            # .codex-plugin/plugin.json + hooks / skills / scripts（入口 vangogh.sh / vangogh.cmd）
 ```
 
 ### 3.2 设计原则
@@ -127,47 +124,47 @@ plugins/
   - `~/.vangogh/cache/`：每个角色一份 `<role_code>.json`（离线降级用），外加全局 agent 缓存
   - `~/.vangogh/preferences.md`（用户私有，永不覆盖）
 - **按会话装载**：
-  - Claude Code 每次启动把角色包写到 `<project>/.claude/skills/<role>/`；
-  - Codex 每次启动把角色包组装成 additional context。
+  - Claude Code 把角色包写成插件目录下的技能 `skills/vangogh-role-<role>/`，不写进用户的项目目录；
+  - Codex 启动时只注入一句常驻说明，角色内容在后台同步到缓存，用到 `vangogh-ask` 时再加载。
 
 ### 3.3 SessionStart hook
 
-1. 检查 token。缺失时注入提示，告诉用户运行 `/vangogh token-set <token>`。
+1. 检查 token。缺失时注入提示，告诉用户运行 `/vangogh:token-set <token>`。
 2. 调用 `bootstrap.sh`：按 token 增量拉取所有已授权的角色包（按 `local_version`），网关不可达时使用本地缓存。
 3. 按 checksum 增量拉取全局 SystemAgent `data-collector`，写到插件自带的 `agents/` 目录。Claude Code 只注册插件自带的 agents。
-4. 从缓存派生项目级 skills：`SKILL.md`、`references/{tables,metrics,methods}.md`、`sql-templates/`、`methods/`、`report-templates/`。
-5. 注入多角色 system prompt：所有已授权角色的 system_prompt 全量注入，由 agent 按任务自主选择角色；调用 MCP 时通过 `role_code` 指定。
-6. 把 `preferences.md` 拼在角色 system_prompt **之后**，让个人偏好覆盖默认行为。
+4. 从缓存派生插件自带的角色 skills：`SKILL.md`、`references/{tables,metrics,methods}.md`、`sql-templates/`、`methods/`、`report-templates/`。
+5. 只注入一段简短的角色索引，角色的 system_prompt 和参考资料放在各自的 skill 里，由 agent 按任务加载；与取数无关的会话不受影响。调用 MCP 时通过 `role_code` 指定角色。
+6. 用户启用了个人偏好时一并注入，让个人偏好覆盖默认行为。
 
 降级：网关不可达且本地没有缓存时，注入一条告警并 `exit 0`，不阻断会话。
 
-### 3.4 PreToolUse hook（第二层保护）
+### 3.4 token 的存放与使用
 
-| 触发条件 | 动作 |
-|---|---|
-| 非 `data-collector` agent 写 `~/.vangogh/preferences.md` | 拦截 |
-| 任何 agent 写 `~/.vangogh/cache/` 或 `~/.vangogh/token` | 拦截 |
-| 任何 shell 在上述路径执行 `>` / `tee` / `rm` / `sed -i` / `mv` | 拦截 |
+- token 只存在 `~/.vangogh/token`（权限 600），**不写进任何客户端配置文件**。
+- MCP 配置里登记的是 helper 脚本，客户端每次连接时运行它现读 token。因此换 token 不用重启，备份或分享配置文件也不会带出 token。
+- 0.1.0 的 PreToolUse 写保护钩子已在 0.2.0 移除：它在每次 Bash / 改文件时都要运行，而数据权限始终由网关强制执行，不依赖它。
 
 ### 3.5 Slash 命令
 
 | 命令 | 行为 |
 |---|---|
-| `/vangogh token-set <token>` | 写入 `~/.vangogh/token`（权限 600） |
-| `/vangogh ask [--roles a,b] <q>` | 显式发起问答；`--roles` 限定本次任务使用的角色 |
-| `/vangogh role-status` | 对比网关侧角色与本地缓存版本 |
-| `/vangogh prefs-edit` / `prefs-sync` / `prefs-resolve` | 编辑偏好、与服务端同步、处理同步冲突 |
-| `/vangogh collect` | 显式触发 data-collector 反馈采集（interactive 模式） |
-| `/vangogh doctor` | 自检：token、网关可达性、缓存、data-collector checksum、偏好同步状态 |
-| `/vangogh update` | 立即更新插件（插件也会在后台自动更新） |
+| `/vangogh:token-set <token>` | 写入 `~/.vangogh/token`（权限 600） |
+| `/vangogh:ask [--roles a,b] <q>` | 显式发起问答；`--roles` 限定本次任务使用的角色 |
+| `/vangogh:role-status` | 对比网关侧角色与本地缓存版本 |
+| `/vangogh:prefs-tune` | 建立、梳理个人偏好，从近期使用习惯挖掘偏好；`on` / `off` 开关 |
+| `/vangogh:prefs-edit` / `/vangogh:prefs-sync` / `/vangogh:prefs-resolve` | 编辑偏好、与服务端同步、处理同步冲突 |
+| `/vangogh:collect` | 显式触发 data-collector 反馈采集（interactive 模式） |
+| `/vangogh:doctor` | 自检：token、网关可达性、缓存、data-collector checksum、偏好同步状态 |
+| `/vangogh:update` | 立即更新插件（插件也会在后台自动更新） |
 
 ### 3.6 个人偏好 preferences.md
 
 - 路径是 `~/.vangogh/preferences.md`，与角色包物理分离。
-- 写入有两条通道：用户自己通过 `prefs-edit` 手编；data-collector 发现稳定的使用模式后，经用户同意 append-only 追加（由 `append_pref.py` 加锁执行）。
+- 写入通道：用户通过 `prefs-tune` / `prefs-edit` 建立和修改；会话中用户明确提出的习惯由 `append_pref.py` 加锁追加，并告知用户。
+- `prefs-tune` 挖掘习惯时，服务端只通过 `get_usage_digest` 返回该 token 本人的调用统计；会话记录只在本机读取。
 - **跨端同步**：平台为每个 token 维护一份服务端副本（`user_preferences` 加 revisions 历史），使用乐观锁。
   - 冲突时返回 `PREF_CONFLICT`，客户端落下 `preferences.remote.md` / `preferences.local.md`，交由用户 `prefs-resolve`。
-  - 内容上限 20 KiB。
+  - 内容上限 1000 字，超出时拒绝写入；已有的超长内容照常可读。
   - 用户可以随时关闭同步。
 - 运营在后台**只能观测，不能代写**。
 
@@ -176,7 +173,7 @@ plugins/
 method 资产的 `script_example` **不会**交给 LLM 读了再重写，而是物化成模板，由共享 invoker 直接执行：
 
 ```
-<project>/.claude/skills/<role>/methods/
+<插件目录>/skills/vangogh-role-<role>/methods/
 ├── run.py                # 指向共享 invoker（plugins/_shared/vangogh_run_method.py）
 ├── <method_id>.py.tpl    # manifest.methods[].script 原文
 └── <method_id>.json      # name / params_schema / recommended_deps
@@ -201,35 +198,43 @@ method 资产的 `script_example` **不会**交给 LLM 读了再重写，而是�
 ### 4.1 技术栈
 
 - **框架与协议**：Python 3.11+，FastAPI；MCP Streamable HTTP transport 为自实现，基于 JSON-RPC 2.0，见 `gateway/mcp_jsonrpc.py`。
-- **数据库访问**：业务库用 `duckdb`，平台库用 `aiomysql` + SQLAlchemy；SQL 解析用 `sqlglot`。
+- **数据库访问**：业务库用 `duckdb` 或 `aiomysql`，由 `common/business_store.py` 按 `[business_db] engine` 分派；平台库用 `aiomysql` + SQLAlchemy；SQL 解析用 `sqlglot`。
 - **业务 DuckDB 的打开方式**：以 `read_only` 打开本地单文件，同步 API 通过 `asyncio.to_thread` 执行。
-- **库文件替换**：库文件被同步替换后会自动切换到新文件。
+- **库文件替换**：DuckDB 库文件被同步替换后会自动切换到新文件。
+- **MySQL 业务库**：连接池 + 会话级只读和 `max_execution_time`；账号应只授予 `SELECT`。
+- **断线取消**：客户端断开或取消请求时，正在执行的查询会一并中断。
 
 ### 4.2 工具清单
 
-所有工具都在 `gateway/mcp_handlers.py` 的 `TOOL_REGISTRY` 中登记，共 19 个：
+所有工具都在 `gateway/mcp_handlers.py` 的 `TOOL_REGISTRY` 中登记，共 13 个。`tools/list` 只向模型返回前 7 个；其余由插件脚本通过 REST 调用，不占用模型上下文：
 
 | 类别 | 工具 |
 |---|---|
-| 角色包 / 元数据 | `list_role_packs` · `get_role_pack` · `list_tables` · `describe_table` · `check_role_reachability` |
-| 取数 | `run_template_sql` · `run_query` |
-| 全局 Agent | `get_system_agent` |
-| 反馈与提案 | `submit_feedback` · `list_feedback_materials` · `get_feedback_material` · `propose_from_feedback_material` · `archive_feedback_material` · `list_pending_change_proposals` · `get_change_proposal` · `submit_change_proposal_revision` |
-| 个人偏好 | `get_preference` · `put_preference` · `set_preference_sync` |
+| 元数据（模型可见） | `list_role_packs` · `list_tables` · `describe_table` · `check_role_reachability` |
+| 取数（模型可见） | `run_template_sql` · `run_query` |
+| 反馈（模型可见） | `submit_feedback` |
+| 同步（仅脚本） | `get_role_pack` · `get_system_agent` |
+| 个人偏好（仅脚本） | `get_preference` · `put_preference` · `set_preference_sync` · `get_usage_digest` |
+
+素材池和提案池的操作不再经过 MCP，统一走后台 REST（运营 skill 用 PAT 调用）。
+
+**结果上限**（只作用于模型通道，配置在当前引擎的配置段）：默认行数 `mcp_default_limit`、总大小 `mcp_max_result_bytes`、单元格长度 `mcp_max_cell_chars`。结果不完整时返回 `truncated: true` 和处理建议，避免模型把样例当成全量。
 
 ### 4.3 横切机制
 
 - **Token 鉴权**：每次工具调用都先校验 token，无效返回 401。
 - **角色归属校验**：数据类工具必须带 `role_code`，且该角色在 token 的绑定列表内，否则返回 403。
 - **ACL 校验**：表级和列级，见 §9。
-- **限流**：每个 token 默认 5 次/秒、50 次/分钟，超出返回 429，同时附 `Retry-After` 和 `X-RateLimit-Remaining`。
+- **限流**：令牌桶，每个 token 默认 5 次/秒、50 次/分钟，超出返回 429，同时附 `Retry-After` 和 `X-RateLimit-Remaining`。
 - **可观测**：所有响应注入 `X-Vangogh-Trace-Id`；5xx 和 429 的错误体里必带 `details.trace_id`。
 - **审计**：**每个工具**的每次调用都写入 `audit_log`。
   - 取数和反馈类工具由 handler 自己写完整记录；
   - 其余元数据类工具由两条 transport 共用的 `gateway/tool_audit.invoke_tool` 统一补记；
   - 哪些工具自审计，由 `ToolDef.self_audited` 在注册表中声明，`test_tool_audit_coverage` 守护二者一致，防止同一次调用被重复计数；
   - `[audit] log_all_tools = false` 可以退回到只记录取数和反馈。
-- **错误归因**：DuckDB 底层异常按以下专用错误类映射，错误体中带 `hint` / `fix_command`：
+- **更新提示**：客户端插件版本落后于已发布版本时，在工具返回前面加一段提示，由 `[client_update]` 控制。
+- **SQL 原文**：默认只存摘要；`[audit] log_sql = true` 时，取数类调用在 `details.sql` 中记录实际执行的 SQL（截断到 4 KB）。
+- **错误归因**：业务库底层异常按以下专用错误类映射，错误体中带处置建议 `hint`，以及该由谁处理的 `fix_by`（`model` / `user` / `ops`）：
   - `BackendTableMissing`
   - `BackendColumnMissing`
   - `BackendSqlError`
@@ -424,9 +429,10 @@ flowchart LR
 
 一个角色包可以和一个后台账号 1:1 绑定为「角色运营」。
 
-- 绑定后，该账号在后台**只能**查看和审批本角色包的反馈与素材；
+- 绑定后，该账号在后台**只能**看到和处理本角色包的反馈、素材、提案与版本；
 - 绑定时会自动挂载内置后台角色 `role_pack_operator`；
-- 这种隔离只作用于后台 REST。MCP 网关上的素材池工具保持跨角色可见，因为 agent 需要发现可复用的素材。
+- 范围由 `admin/services/scope_svc.py` 收敛，不靠权限码：提案的影响范围只包含本角色包时才能合入；影响到其他角色包时只能参与修订；全局资产一律拒绝；
+- 组装和发布版本时，表 / 列范围不得超出本角色包当前已发布的版本。
 
 ---
 
@@ -545,15 +551,15 @@ Bearer → admin_tokens（active 且未过期）→ admin_users（active）
 | 层次 | 实现 | 作用 |
 |---|---|---|
 | 网络 | 客户端不能直连数据库，必须经过网关 | 隔离 |
-| 引擎 | 业务 DuckDB 以 `read_only` 打开 | 兜底 |
-| AST | 用 sqlglot 按 duckdb 方言解析后做白名单校验 | 主防线 |
+| 引擎 | DuckDB 以 `read_only` 打开；MySQL 用只读账号 + 只读会话 | 兜底 |
+| AST | 用 sqlglot 按目标数据源的方言解析后做白名单校验 | 主防线 |
 | 重写 | 把受限表的引用替换为已裁列、已过滤的子查询 | 列/行范围的执行层 |
 | 强制 | 注入 LIMIT，禁止多语句，禁止访问系统库 | 兜底 |
 | 审计 | 记录全部调用 | 事后追溯 |
 
 ### 9.2 AST 校验规则
 
-`validate_sql(sql, role_acl)` 定义在 `common/sql_guard.py`，按以下顺序校验：
+`validate_sql(sql, role_acl, …)` 定义在 `common/sql_guard.py`，按以下顺序校验。**校验用的方言必须与执行端一致**，否则两边对字符串和引号的理解不同，可能绕过 ACL；本地表取 `business_store.dialect()`，远程表取该数据源的 `dialect`。
 
 1. 解析失败 → `SQL_PARSE_FAILED`。
 2. 只允许 `SELECT` / `WITH`，其余语句 → `FORBIDDEN_STMT`。
@@ -563,8 +569,9 @@ Bearer → admin_tokens（active 且未过期）→ admin_users（active）
 6. 列 ACL 采用**黑名单语义**。
    - 默认可以查授权表的全部列；管理员用 `"!列名"` 显式禁列，查询命中禁列 → `FORBIDDEN_COLUMN`。
    - 这一步只在能判断出列属于哪张表时生效，包括无前缀的单表查询、以表名或表别名做前缀的列。
-7. **受限表重写**：配置了禁列或行过滤的表，在 SQL 中**每个引用点**都替换为 `(SELECT * EXCLUDE (禁列) FROM t WHERE 行过滤) AS 原别名`。
-8. 强制 LIMIT：未指定时注入默认值（1000），上限 10000。
+7. **受限表重写**：配置了禁列或行过滤的表，在 SQL 中**每个引用点**都替换为 `(SELECT * EXCLUDE (禁列) FROM t WHERE 行过滤) AS 原别名`。MySQL 没有 `EXCLUDE`，改用按表元数据展开的显式列清单；没登记列清单的表会直接拒绝。
+8. 强制 LIMIT：未指定时注入默认值（模型通道 5000，其他通道 1000），上限 10000，均可配置。
+9. MySQL 方言额外拒绝双引号标识符（MySQL 会当成字符串常量，静默算错）和带库名前缀的表名。
 
 ### 9.3 受限表重写
 
@@ -646,11 +653,11 @@ JOIN dim_channel c USING (channel_code)
 
 ## 10. 远程数据源
 
-除了本地 DuckDB，网关还可以接入实现了 [远程数据源协议](remote-source-protocol.md) 的 SQL-over-HTTP 服务。
+除了本地业务库，网关还可以接入实现了 [远程数据源协议](remote-source-protocol.md) 的 SQL-over-HTTP 服务。
 
 - **配置**：`[data_source.<code>]` 段，一段对应一个源，**配置文件是唯一真源**，后台只读展示。
 - **路由**：`validate_sql` 通过后，按 `tables_meta.source_code` 决定发往哪里：
-  - 全部是本地表 → DuckDB；
+  - 全部是本地表 → 本地业务库；
   - 全部属于同一个远程源 → 整条 SQL 转发到该源的 `POST /query`；
   - 混合引用 → `CROSS_SOURCE_JOIN 400`。
 - **防护不减层**：本地的 AST、ACL、行过滤、LIMIT 照常先执行；远端自己的防护是第二道闸；脱敏仍按本地 `columns_json[].masked` 在网关执行。
@@ -695,7 +702,7 @@ table_acl           (role_pack_id, table_name, allowed_columns, row_filter_sql,
 
 -- 5. 反馈飞轮
 feedback · feedback_materials · change_proposals · change_proposal_revisions
-feedback_lark_messages   -- 可选：飞书审批卡片与反馈的映射
+feedback_lark_messages   -- 可选：飞书通知卡片与反馈的映射
 
 -- 6. 全局 Agent / 偏好
 system_agents       (name, version, content_md, checksum, status(draft/active/archived))
@@ -718,7 +725,7 @@ data_apps · data_app_api_keys · data_app_table_acl · data_app_templates
 
 几点说明：
 
-- `audit_log.payload_hash` 只存 hash，**不存 SQL 原文**。
+- `audit_log.payload_hash` 只存 hash。SQL 原文默认不存；打开 `[audit] log_sql` 后写入 `details.sql`。
 - `permission_code` 是应用侧常量，不建字典表；写入前由 service 用白名单校验。
 
 ---
@@ -820,8 +827,8 @@ Authorization: Bearer <token>
 运营在后台按 user_label 检索：
     有 token → 追加绑定角色（PUT /tokens/{id}/roles）
     无 token → 新建并绑定，明文只展示一次，通过安全渠道交给用户
-  → 用户安装插件并 /vangogh token-set <token>
-  → 启动会话：bootstrap 拉取角色包 + data-collector + 注入多角色 prompt 与 preferences
+  → 用户安装插件并 /vangogh:token-set <token>
+  → 启动会话：bootstrap 拉取角色包 + data-collector + 注入角色索引与 preferences
   → 提问 → AI 按 system_prompt + references + 模板调用 MCP → 网关校验并执行 → 返回结果
   → 满足沉淀条件时，data-collector 提炼候选变更并上报
 ```
@@ -899,24 +906,25 @@ vN 上线后错误率上升，或反馈集中出现负面
 
 | 组件 | 选型 |
 |---|---|
-| MCP 网关 | Python 3.11 + FastAPI + 自实现 MCP Streamable HTTP + duckdb + aiomysql + sqlglot |
+| MCP 网关 | Python 3.11 + FastAPI + 自实现 MCP Streamable HTTP + duckdb / aiomysql + sqlglot |
 | 运营后台 | Python 3.11 + FastAPI + SQLAlchemy + alembic |
 | 前端 | Vite + Vue 3 + Element Plus + Pinia + Monaco Editor + markdown-it |
 | SQL 模板 | Jinja2 SandboxedEnvironment |
-| 客户端插件 | Bash hooks + Python scripts + Markdown skills；openclaw 为 TS 源码包（pnpm） |
-| 业务库 | DuckDB 单文件（只读） |
+| 客户端插件 | Bash hooks + Python scripts + Markdown skills |
+| 业务库 | DuckDB 单文件（默认）或 MySQL 8.0+，只读 |
 | 平台库 | MySQL 8.0+ |
 | 依赖与质量 | uv、ruff、mypy（strict）、pytest + pytest-asyncio |
 
 ```
 src/vangogh/
-├── common/    config / db / models / errors / sql_guard / template_render / masking /
+├── common/    config / db / business_store（duckdb / mysql）/ models / errors / sql_guard / template_render / masking /
 │              permissions / passwords / audit_source / lark_client（可选）/ logging
 ├── gateway/   server / mcp_handlers（TOOL_REGISTRY）/ mcp_jsonrpc / query_service /
 │              business_db / remote_source / acl / audit / tool_audit / rate_limit /
+│              instructions / cancellation / client_update / usage_digest /
 │              external_api/（对外 /api/v1）
 └── admin/     server / cli（create-superuser）/ auth / routes/ / services/ / schemas / web/
-src/migrations/versions/0001_initial.py
+src/migrations/versions/
 plugins/  skills/vangogh-operate/  scripts/  tests/  deploy/config/
 ```
 

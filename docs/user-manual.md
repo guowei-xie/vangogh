@@ -1,6 +1,6 @@
 # vangogh 分析师使用手册
 
-> 本手册写给在 AI 客户端（Claude Code / Codex / openclaw）里用 vangogh 做数据分析的**分析师**。
+> 本手册写给在 AI 客户端（Claude Code / Codex）里用 vangogh 做数据分析的**分析师**。
 > 如果界面与本手册描述不一致，以实际显示为准。运营后台的操作见 [admin-guide.md](admin-guide.md)。
 
 ## 目录
@@ -42,25 +42,23 @@ vangogh 让你在 AI 客户端里用**自然语言**查数和分析。
 4. **自检**：运行 `/vangogh:doctor`，确认阻塞项全部是 `[OK]`。
 5. **提问**：直接提出你的第一个业务问题，例如「2026 年 9 月各渠道大类 GMV 达成怎么样？」，也可以用 `/vangogh:ask <问题>` 显式提问。
 
-其他客户端的安装步骤不同，请按网关上发布的安装说明操作：
-
-- Codex：`<gateway_url>/download/codex-plugin/CODEX_INSTALL.md`
-- openclaw：`<gateway_url>/download/openclaw-plugin/OPENCLAW_INSTALL.md`
+Codex 的安装步骤不同，请按网关上发布的安装说明操作：`<gateway_url>/download/codex-plugin/INSTALL.md`。
 
 ## 3. 客户端命令一览
 
-以下以 Claude Code 的写法为准。Codex 的命令同名；openclaw 用命令行形态，比如 `openclaw vangogh-ask`，并且暂不支持偏好类命令。
+以下命令在 Claude Code 对话框中输入。Codex 没有这些斜杠命令，用自然语言调用对应的技能：`vangogh-ask`（提问取数）、`vangogh-collect`（反馈）、`vangogh-doctor`（自检）、`vangogh-manage`（角色、偏好、更新等）。
 
 | 命令 | 用途 |
 |---|---|
 | `/vangogh:ask [--roles 角色1,角色2] <问题>` | 显式发起一次问答或分析。不带 `--roles` 时按问题内容自动匹配角色 |
 | `/vangogh:role-status` | 列出你可用的角色包和本地缓存的版本 |
 | `/vangogh:doctor [--fix]` | 自检安装、token、网关和角色包；加 `--fix` 会自动修复能修的问题 |
-| `/vangogh:token-set <token>` | 写入或更换 token（保存在 `~/.vangogh/token`，只有本机账户可读） |
+| `/vangogh:token-set <token>` | 写入或更换 token（保存在 `~/.vangogh/token`，只有本机账户可读）；下一次连接自动生效，不用重启 |
 | `/vangogh:collect` | 手动触发反馈收集，逐条确认后上报 |
-| `/vangogh:prefs-edit` | 编辑本地的个人偏好文件 |
+| `/vangogh:prefs-tune [init \| review \| suggest \| on \| off]` | 建立、梳理个人偏好，或从近期使用习惯里找出值得记的偏好；`on` / `off` 开启或关闭个人偏好 |
+| `/vangogh:prefs-edit [想怎么改]` | 查看个人偏好，并让 AI 按你的描述改写 |
 | `/vangogh:prefs-sync [pull \| --on \| --off \| --status]` | 把个人偏好与服务端同步 |
-| `/vangogh:prefs-resolve` | 处理偏好同步冲突（4 选 1） |
+| `/vangogh:prefs-resolve` | 本机与服务端的偏好不一致时，比对并合并 |
 | `/vangogh:update [--check \| --rollback]` | 立即更新插件，或者查看版本、回退到上一版 |
 
 ## 4. 日常使用：提问、偏好、反馈
@@ -86,16 +84,16 @@ vangogh 让你在 AI 客户端里用**自然语言**查数和分析。
 
 ### 4.2 个人偏好
 
-个人偏好是一份 Markdown 文件，路径为 `~/.vangogh/preferences.md`，记录你的默认口径、常用维度、提问习惯和不希望 AI 做的事。AI 每次开会话都会遵守它，而且角色包更新**不会覆盖**它。
+个人偏好是一份 Markdown 文件，路径为 `~/.vangogh/preferences.md`，记录你的默认口径、常用维度、提问习惯和不希望 AI 做的事。AI 每次开会话都会遵守它，而且角色包更新**不会覆盖**它。上限 1000 字，越简短越管用。
 
-1. 运行 `/vangogh:prefs-edit`，在编辑器里改完保存。
-2. 想在多台设备之间同步：
-   - `/vangogh:prefs-sync --on` 开启同步；
-   - `pull` 手动拉取；
-   - `--status` 查看同步状态。
-3. 同步时如果提示冲突，运行 `/vangogh:prefs-resolve`，从四个方案里选一个：**保留本地**、**取用远端**、**让 Agent 合并**、**暂不处理**。
+1. **第一次设置**：运行 `/vangogh:prefs-tune`。它先问你要不要启用个人偏好，再用几道选择题（选项来自你的角色里的真实口径和字段）生成第一版，确认后写入。
+2. **定期梳理**：已有偏好时再运行它，会合并重复条目、压缩啰嗦的写法、列出互相矛盾或疑似过时的条目让你定；然后根据你近 30 天的取数记录和会话里提过的要求，列出值得记下来的习惯让你勾选。
+3. **直接改**：例如 `/vangogh:prefs-edit 把默认时间粒度改成按周`，AI 改写后给你确认。
+4. **不想用**：`/vangogh:prefs-tune off` 关闭。已有内容保留在本机，`on` 可重新开启。开关只对当前这台电脑生效。
+5. **跨设备同步**：默认开启。`/vangogh:prefs-sync --off` 关闭，`--on` 开启，`--status` 查看状态，`pull` 手动拉取。
+6. 两台设备都改过偏好时，会话开头会提示不一致，运行 `/vangogh:prefs-resolve`：互补的内容自动合并，有矛盾的条目逐条让你选。
 
-偏好内容最大 20 KiB。
+你在会话中明确提出的个人习惯（如「以后都按周看」），AI 会自动记到偏好里并告诉你。挖掘习惯时，会话记录只在本机读取，原话和 SQL 不会写进偏好，也不会上传。
 
 ### 4.3 反馈：把经验沉淀回平台
 
@@ -126,7 +124,7 @@ vangogh 让你在 AI 客户端里用**自然语言**查数和分析。
 **自动更新**：
 
 - 插件会在会话启动时检查新版本，在后台下载并校验，下次开会话时自动换上，AI 也会在对话里提醒你重启。
-- 不想等可以执行 `/vangogh:update`。
+- 不想等可以执行 `/vangogh:update`，更新后需要完全重启客户端。
 - 在 `~/.vangogh/env` 里设置 `VANGOGH_AUTO_UPDATE=0` 可以关闭自动更新。
 
 ## 6. 附录与 FAQ
@@ -153,7 +151,7 @@ A：你的 token 绑定的角色包不覆盖这个问题领域。运行 `/vangog
 A：口径更新后，运营还要重新发布角色包版本，你下次开会话才会拿到。也有可能你的 token 被固定（pin）在了某个版本上。
 
 **Q：查询很慢，或者返回的行数不完整？**
-A：单次查询超时是 30 秒；结果默认截断为 1000 行，上限 10000 行，响应里会注明实际生效的行数限制。数据量大时，建议先聚合再取数。
+A：单次查询超时是 30 秒。对话里取数默认最多 5000 行，SQL 写了 `LIMIT` 时最多 10000 行，总大小约 1 MB（均可由管理员调整）；结果被截断时响应里会有明确提示。数据量大时建议先聚合；确实要全量明细，可以让 AI 导出成本地 CSV。
 
 **Q：AI 给的数字和我自己算的不一样？**
 A：先确认口径，比如 GMV 是按原价还是实付，以及 `dt` 快照取的是不是最新一天。如果确认是角色包的口径有问题，用 `/vangogh:collect` 反馈给运营。

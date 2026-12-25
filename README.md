@@ -2,7 +2,7 @@
 
 > 一个面向数据分析团队的 **AI 分析助手内容中台**：MCP 网关 + 运营后台 + 多客户端插件。
 
-分析师在 Claude Code、Codex、openclaw 等 AI 客户端里用自然语言提问、取数、做归因。要让 AI 答得准，它需要知道的东西有：指标口径、分析方法、SQL 模板、系统提示词、分析工作流，以及能查哪些表、哪些列。vangogh 把这些沉淀成**可运营的内容资产**：
+分析师在 Claude Code、Codex 等 AI 客户端里用自然语言提问、取数、做归因。要让 AI 答得准，它需要知道的东西有：指标口径、分析方法、SQL 模板、系统提示词、分析工作流，以及能查哪些表、哪些列。vangogh 把这些沉淀成**可运营的内容资产**：
 
 - 资产按岗位打包成**角色包**，发放到客户端；
 - 所有取数经 **MCP 网关**执行，网关负责鉴权、表/列 ACL、SQL AST 校验、脱敏和审计；
@@ -27,9 +27,9 @@ flowchart LR
     G[鉴权 · 表/列 ACL · SQL AST 校验<br/>脱敏 · 限流 · 审计]
   end
   subgraph 客户端 [分析师客户端 · 使用端]
-    D[Claude Code / Codex / openclaw]
+    D[Claude Code / Codex]
   end
-  DB[(业务库<br/>DuckDB 只读)]
+  DB[(业务库只读<br/>DuckDB 或 MySQL)]
   R[(远程数据源<br/>SQL-over-HTTP，可选)]
   B -->|提案合入| A
   A --> C
@@ -87,14 +87,14 @@ flowchart LR
 
 ### 客户端插件包发放
 
-这一页按渠道（claude-code / codex / openclaw / 运营 skill）列出各插件包的构建产物、sha256、下载链接和安装说明。配合 Token 管理签发凭证，就能把客户端发给分析师安装。
+这一页按渠道（claude-code / codex / 运营 skill）列出各插件包的构建产物、sha256、下载链接和安装说明。配合 Token 管理签发凭证，就能把客户端发给分析师安装。
 
 ![插件包发放页](docs/assets/manual-admin-plugin-builds.png)
 
 ### 其他能力
 
 - **运营分析**：按分析对象分三页，分别看分析师使用（调用量、活跃/授权分析师、成功率、留存、闲置 Token）、对外数据应用的用量、以及反馈 → 提案 → 合入的漏斗。
-- **审计中心**：逐条记录每次工具调用。SQL 原文不落库，只存 sha256 摘要。
+- **审计中心**：逐条记录每次工具调用，可以从运营分析的调用数直接下钻过来。SQL 原文默认不落库，只存 sha256 摘要；需要排查调用明细时可用 `[audit] log_sql = true` 打开。
 - **资产全景图**：把用户、角色包、内容资产、数据表、数据源连成一张关系图，用来评估改动的影响面。
 - **数据应用**：面向 BI / ETL 等非 AI 系统的只读 REST 取数通道，见下文「对外只读查数服务」。
 - **远程数据源**：可以接入任意实现了 [远程数据源协议](docs/remote-source-protocol.md) 的 SQL-over-HTTP 服务。远程表和本地表共用同一套 ACL、模板与脱敏体系。
@@ -137,12 +137,11 @@ demo 使用 `deploy/config/config.demo.ini`（Makefile 已通过 `VANGOGH_CONFIG
 ### 接一个客户端试试
 
 1. 在后台「Token 管理」新建 Token，绑定 `ecom_ops_analyst`。明文只显示一次，请立即复制。
-2. 构建插件包：`VANGOGH_RELEASE_GATEWAY_URL=http://127.0.0.1:8089 ./scripts/build_plugin_release.sh all 0.1.0`。产物写入 `static/download/`，由网关的 `/download/*` 对外提供。
+2. 构建插件包：`VANGOGH_RELEASE_GATEWAY_URL=http://127.0.0.1:8089 ./scripts/build_plugin_release.sh all`。产物写入 `static/download/`，由网关的 `/download/*` 对外提供。
 3. 按对应客户端的安装说明安装，并写入 token：
    - Claude Code：[plugins/claude-code/vangogh/INSTALL.md](plugins/claude-code/vangogh/INSTALL.md)，一键安装脚本是 `<gateway_url>/download/claude-plugin/install-desktop.sh`
-   - Codex：[plugins/codex/vangogh/CODEX_INSTALL.md](plugins/codex/vangogh/CODEX_INSTALL.md)
-   - openclaw：[plugins/openclaw/vangogh/OPENCLAW_INSTALL.md](plugins/openclaw/vangogh/OPENCLAW_INSTALL.md)
-4. 完全重启客户端，运行 `/vangogh doctor` 自检，然后直接提问，例如：
+   - Codex：[plugins/codex/vangogh/INSTALL.md](plugins/codex/vangogh/INSTALL.md)，一键安装脚本是 `<gateway_url>/download/codex-plugin/install-codex.sh`（Windows 用同目录的 `install-codex.ps1`）
+4. 完全重启客户端，自检（Claude Code 运行 `/vangogh:doctor`，Codex 使用 `vangogh-doctor` 技能），然后直接提问，例如：
    - 「2026 年 9 月各渠道大类 GMV 达成怎么样？缺口在哪？」
    - 「8 月达人种草渠道的退款率为什么这么高？」
 
@@ -193,14 +192,38 @@ demo 使用 `deploy/config/config.demo.ini`（Makefile 已通过 `VANGOGH_CONFIG
 | `[admin]` | 后台端口；`public_prefix` 是对外子路径前缀，默认 `/vangogh`，后台地址为 `<host>/vangogh/admin/` |
 | `[auth]` | `providers`：后台登录通道，逗号分隔，`local`（本地账号，默认）和 / 或 `lark`；`session_ttl_days` 是本地登录会话的有效期 |
 | `[lark]` | **可选**飞书应用。要作为登录通道，需要 `enabled = true` 且 `[auth] providers` 里包含 `lark`；`host` 可切换国内版或国际版（larksuite） |
-| `[lark_notify]` | **可选**：新反馈到来时给运营推送飞书审批卡片，复用 `[lark]` 凭据，默认关闭 |
-| `[business_duckdb]` | 业务库 DuckDB 文件路径（网关以 `read_only` 方式打开）、允许的 schema、超时与行数上限 |
+| `[lark_notify]` | **可选**：新反馈到来时给运营推送飞书通知卡片（卡片只通知并跳转后台，审批在后台完成），复用 `[lark]` 凭据，默认关闭 |
+| `[business_db]` | 本地业务库引擎：`engine = duckdb`（默认）或 `mysql`，见下文「业务库引擎」 |
+| `[business_duckdb]` | `engine = duckdb` 时生效：DuckDB 文件路径（网关以 `read_only` 方式打开）、允许的 schema、超时与结果上限 |
+| `[business_mysql]` | `engine = mysql` 时生效：连接信息（只配只读账号）、超时、连接池与结果上限 |
 | `[platform_mysql]` | 平台库（MySQL 8.0+），存放 token、角色包、内容资产、反馈、审计等元数据 |
 | `[rate_limit]` | 每个 token 的限流，默认 5 次/秒、50 次/分钟 |
 | `[external_api]` | 对外只读查数服务 `/api/v1` 的总开关，默认关闭 |
-| `[audit]` | 是否对全部 MCP 工具调用写审计（运营分析依赖它） |
+| `[audit]` | `log_all_tools`：是否对全部 MCP 工具调用写审计（运营分析依赖它）；`log_sql`：是否记录 SQL 原文，默认关闭 |
+| `[client_update]` | 客户端插件版本落后时，是否在工具返回里提示有新版本 |
 | `[template_render]` | SQL 模板渲染层的安全参数和应急降级开关 |
 | `[data_source.<code>]` | **可选**远程 SQL 数据源，一段对应一个源，协议见 [docs/remote-source-protocol.md](docs/remote-source-protocol.md) |
+
+### 业务库引擎
+
+本地业务库可以是 DuckDB 单文件（默认，demo 用它），也可以是 MySQL 8.0 或协议兼容的数据库：
+
+```ini
+[business_db]
+engine = mysql
+
+[business_mysql]
+host = <主机>
+port = 3306
+database = <业务库名>
+user = <只读账号>
+password_file = /etc/vangogh/business_mysql.pwd
+```
+
+- 引擎决定本地表的 SQL 方言。网关按这个方言校验、改写和执行，也会据此告诉 AI 该怎么写 SQL。
+- **切换引擎不会自动转换已有内容**：SQL 模板、指标 SQL、行过滤条件都要改写成新方言。示范角色包是 DuckDB 方言，只能配 DuckDB 使用。
+- MySQL 方言下，网关拒绝用双引号写标识符（MySQL 会把它当成字符串，结果静默出错），请用反引号。
+- 账号只授予 `SELECT`。
 
 ### 后台账号
 
@@ -238,7 +261,7 @@ uv run python -m pytest -q
 - **进程**：网关（`vangogh-gateway`，默认 `:8089`）和后台（`vangogh-admin`，默认 `:8090`，API 与 SPA 同端口）是两个独立进程。可以用 systemd、supervisor 或容器托管，以低权限用户运行。
 - **准备**：执行 `./scripts/server_bootstrap.sh [--with-migrate] [--with-plugins]`，它会幂等地完成构建前端、建 `.venv`、执行迁移、打插件包这几步。
 - **配置**：`cp deploy/config/config.ini.example deploy/config/config.ini && chmod 600`，按注释填写。口令可以放进 `password_file` / `api_key_file` 外置文件。
-- **数据**：业务 DuckDB 以只读方式挂载到部署机；平台库用 MySQL 8.0+。
+- **数据**：业务库用 DuckDB 时以只读方式挂载到部署机，用 MySQL 时配只读账号；平台库用 MySQL 8.0+。
 - **反向代理**：前置层终结 TLS，把 `<prefix>/` 转发到网关、`<prefix>/admin/` 转发到后台。`<prefix>` 与 `public_prefix` 保持一致。
 - **健康检查**：`GET /healthz`（网关）、`GET /admin/healthz`（后台）。
 - **升级**：拉取新代码后重跑 bootstrap（加 `--with-migrate --with-plugins`），再重启两个进程。
@@ -278,8 +301,8 @@ src/vangogh/common/      配置 / 鉴权 / 模型 / SQL guard / 模板渲染 / �
 src/vangogh/gateway/     MCP 网关（JSON-RPC + REST）、查询路由、远程数据源、对外 /api/v1
 src/vangogh/admin/       运营后台 FastAPI（routes / services / schemas）
 src/vangogh/admin/web/   Vite + Vue 3 + Element Plus 前端
-src/migrations/          alembic（单一初始迁移 0001_initial）
-plugins/                 Claude Code / Codex / openclaw 客户端插件（_shared 为共享模块）
+src/migrations/          alembic 迁移
+plugins/                 Claude Code / Codex 客户端插件（_shared 为共享模块）
 skills/vangogh-operate/  运营 Skill（基于后台 API 的对话式运营）
 scripts/                 示范数据 / 示范角色包 / 全局资产 / 部署 bootstrap / 插件打包
 deploy/config/           配置模板
