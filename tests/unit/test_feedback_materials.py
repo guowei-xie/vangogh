@@ -143,18 +143,32 @@ async def test_create_from_feedback_with_accepted_subset():
     assert material.candidates_json == subset
 
 
-async def test_create_from_feedback_subset_ignored_when_material_exists():
+async def test_create_from_feedback_reuse_overwrites_candidates_with_this_decision():
+    """素材 restore 回 available 后再次采纳：复用素材，但候选必须换成本轮决策（含审批人修正）。"""
     existing = _material()
     session = AsyncMock()
     session.execute = AsyncMock(return_value=_scalar_result(existing))
 
+    revised = [{"id": "C9", "summary": "修订版", "reviewer_edited": True}]
     material, created = await feedback_material_svc.create_from_feedback(
-        session, _feedback(), candidates=[{"id": "C9"}]
+        session, _feedback(), candidates=revised
     )
 
     assert material is existing
     assert created is False
+    assert material.candidates_json == revised
     session.add.assert_not_called()
+
+
+async def test_create_from_feedback_reuse_without_subset_keeps_candidates():
+    existing = _material()
+    before = list(existing.candidates_json)
+    session = AsyncMock()
+    session.execute = AsyncMock(return_value=_scalar_result(existing))
+
+    material, _ = await feedback_material_svc.create_from_feedback(session, _feedback())
+
+    assert material.candidates_json == before
 
 
 async def test_list_materials_default_excludes_archived_and_filters_target_kind():
@@ -330,3 +344,31 @@ async def test_accept_feedback_creates_material_not_proposal():
     assert any(isinstance(obj, FeedbackMaterial) for obj in added)
     assert any(isinstance(obj, AuditLog) for obj in added)
     assert not any(isinstance(obj, ChangeProposal) for obj in added)
+
+
+async def test_list_materials_exposes_and_filters_reviewer_revision():
+    """运营 skill 靠列表的 reviewer_* 字段发现经审批人修正的素材，并可只看这类。"""
+    plain = _material("available")
+    revised = _material("available")
+    revised.id = 12
+    revised.candidates_json = [
+        {"id": "C1", "category": "metric", "summary": "修订版", "reviewer_edited": True,
+         "original": {"summary": "原稿"}},
+        {"id": "C2", "category": "metric", "summary": "s"},
+    ]
+    noted = _material("available")
+    noted.id = 13
+    noted.candidates_json = [{"id": "C3", "category": "metric", "reviewer_note": "补充"}]
+    session = AsyncMock()
+    session.execute = AsyncMock(return_value=_scalars_all_result([plain, revised, noted]))
+
+    rows = await feedback_material_svc.list_materials(session)
+    by_id = {r["id"]: r for r in rows}
+    assert by_id[11]["reviewer_revised_count"] == 0 and by_id[11]["has_reviewer_note"] is False
+    assert by_id[12]["reviewer_revised_count"] == 1 and by_id[12]["has_reviewer_note"] is False
+    assert by_id[13]["reviewer_revised_count"] == 0 and by_id[13]["has_reviewer_note"] is True
+
+    only = await feedback_material_svc.list_materials(session, reviewer_revised=True)
+    assert sorted(r["id"] for r in only) == [12, 13]
+    rest = await feedback_material_svc.list_materials(session, reviewer_revised=False)
+    assert [r["id"] for r in rest] == [11]

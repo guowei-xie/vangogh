@@ -20,14 +20,15 @@ import inspect
 import pytest
 from pydantic import BaseModel
 
+from tests.unit.fake_db import FakeSession
 from vangogh.common.auth import TokenCtx
 from vangogh.common.config import get_config, reset_config_cache
-from vangogh.common.errors import VangoghError
+from vangogh.common.errors import InternalError, VangoghError
 from vangogh.common.models import AuditLog
 from vangogh.gateway import mcp_handlers, tool_audit
 from vangogh.gateway.mcp_handlers import TOOL_REGISTRY
 from vangogh.gateway.registry import ToolDef
-from tests.unit.fake_db import FakeSession
+from vangogh.gateway.request_meta import set_request_meta
 
 
 class _Req(BaseModel):
@@ -66,8 +67,7 @@ async def test_every_registered_tool_is_audited_or_self_audited():
             session,
             _ctx(),
             _tool(name, _ok_handler, self_audited=td.self_audited),
-            _Req(),
-            transport="rest",
+            _Req()
         )
         rows = _audit_rows(session)
         if td.self_audited:
@@ -112,13 +112,14 @@ def test_self_audited_flag_matches_handlers_that_write_audit():
 
 
 async def test_audit_row_carries_role_code_and_transport():
+    # 通道由入口写进 request_meta，write_audit 统一并入 details
+    set_request_meta(transport="jsonrpc")
     session = FakeSession()
     await tool_audit.invoke_tool(
         session,
         _ctx(),
         _tool("list_tables", _ok_handler),
-        _Req(role_code="ecom-ops-analyst"),
-        transport="jsonrpc",
+        _Req(role_code="ecom-ops-analyst")
     )
     (row,) = _audit_rows(session)
     assert row.role_code == "ecom-ops-analyst"
@@ -133,7 +134,7 @@ async def test_failed_call_is_audited_with_err_code_and_reraises():
     session = FakeSession()
     with pytest.raises(VangoghError):
         await tool_audit.invoke_tool(
-            session, _ctx(), _tool("describe_table", boom), _Req(), transport="rest"
+            session, _ctx(), _tool("describe_table", boom), _Req()
         )
     (row,) = _audit_rows(session)
     assert row.ok == 0
@@ -145,13 +146,14 @@ async def test_unexpected_exception_is_audited_and_reraises():
         raise RuntimeError("kaboom")
 
     session = FakeSession()
-    with pytest.raises(RuntimeError):
+    with pytest.raises(InternalError) as ei:
         await tool_audit.invoke_tool(
-            session, _ctx(), _tool("list_tables", boom), _Req(), transport="rest"
+            session, _ctx(), _tool("list_tables", boom), _Req()
         )
     (row,) = _audit_rows(session)
     assert row.ok == 0
     assert row.err_code == "INTERNAL_ERROR"
+    assert isinstance(ei.value.__cause__, RuntimeError)  # 原异常保留在链上供日志排查
 
 
 async def test_audit_write_failure_never_breaks_the_tool_call():
@@ -162,8 +164,7 @@ async def test_audit_write_failure_never_breaks_the_tool_call():
             raise RuntimeError("db down")
 
     result = await tool_audit.invoke_tool(
-        ExplodingSession(), _ctx(), _tool("list_tables", _ok_handler), _Req(),
-        transport="rest",
+        ExplodingSession(), _ctx(), _tool("list_tables", _ok_handler), _Req()
     )
     assert result == {"ok": True}
 
@@ -175,6 +176,6 @@ async def test_log_all_tools_switch_disables_wrapper_audit(monkeypatch):
     monkeypatch.setattr(cfg.audit, "log_all_tools", False)
     session = FakeSession()
     await tool_audit.invoke_tool(
-        session, _ctx(), _tool("list_tables", _ok_handler), _Req(), transport="rest"
+        session, _ctx(), _tool("list_tables", _ok_handler), _Req()
     )
     assert not _audit_rows(session)

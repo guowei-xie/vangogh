@@ -127,3 +127,23 @@ def test_cli_skips_malformed_packs(tmp_path: Path, missing: str):
     pack.pop(missing)
     (cache_dir / "x.json").write_text(json.dumps(pack))
     assert _M.main([str(cache_dir), str(SHARED)]) == 0
+
+
+def test_tampered_generated_file_is_regenerated(tmp_path: Path):
+    """生成物被改过（指纹里记了每个文件的哈希）就重新生成，而不是信任旧指纹跳过。"""
+    methods_dir = tmp_path / "methods"
+    methods = _pack_methods("a")
+    assert _M.materialize_role_methods(methods_dir, methods, _RUN_PY_SRC) is True
+    (methods_dir / "a.py.tpl").write_text("print('tampered')\n", encoding="utf-8")
+    assert _M.materialize_role_methods(methods_dir, methods, _RUN_PY_SRC) is True
+    assert (methods_dir / "a.py.tpl").read_text() == "print('a')\n"
+
+
+def test_invalid_method_ids_skipped(tmp_path: Path, capsys):
+    methods_dir = tmp_path / "methods"
+    methods = _pack_methods("ok_1") + _pack_methods("../evil")
+    _M.materialize_role_methods(methods_dir, methods, _RUN_PY_SRC)
+    assert (methods_dir / "ok_1.py.tpl").exists()
+    assert not (tmp_path / "evil.py.tpl").exists()
+    assert not list(tmp_path.rglob("*evil*"))
+    assert "../evil" in capsys.readouterr().err

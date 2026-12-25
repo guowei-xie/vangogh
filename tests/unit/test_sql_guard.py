@@ -1,10 +1,13 @@
-"""SQL Guard 关键场景。PRD §7。"""
+"""SQL Guard 关键场景。"""
 from __future__ import annotations
+
+from functools import partial
 
 import pytest
 import sqlglot
 from sqlglot import expressions as exp
 
+from vangogh.common import sql_guard as _sg
 from vangogh.common.errors import (
     ForbiddenColumn,
     ForbiddenFunc,
@@ -12,7 +15,12 @@ from vangogh.common.errors import (
     ForbiddenTable,
     SqlParseFailed,
 )
-from vangogh.common.sql_guard import _normalize, validate_sql
+from vangogh.common.sql_guard import _normalize
+
+# 本文件覆盖 DuckDB 方言路径（远程 DuckDB 源）；本地业务库的 MySQL 方言见
+# test_sql_guard_mysql.py。
+validate_sql = partial(_sg.validate_sql, dialect="duckdb")
+
 
 
 def test_select_within_acl_ok(ops_acl):

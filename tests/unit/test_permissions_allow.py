@@ -105,3 +105,33 @@ def test_merge_refuses_bad_shape(tmp_path: Path, payload: str) -> None:
     settings.write_text(payload, encoding="utf-8")
     with pytest.raises(SystemExit):
         mod.merge_allow(settings, ["mcp__vangogh"], tag=TAG)
+
+
+def test_replace_allow_swaps_stale_and_backs_up(tmp_path: Path) -> None:
+    mod = load_module()
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"permissions": {"allow": ["wide", "keep"], "deny": ["x"]}}), encoding="utf-8")
+    assert mod.replace_allow(settings, ["wide"], ["narrow-a", "keep"], tag=TAG) == (["wide"], ["narrow-a"])
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert data["permissions"] == {"allow": ["keep", "narrow-a"], "deny": ["x"]}
+    assert len(list(tmp_path.glob("settings.json.bak.*"))) == 1
+    # 没有旧规则：什么都不做（新增就是扩权，得走 merge_allow）
+    assert mod.replace_allow(settings, ["wide"], ["narrow-b"], tag=TAG) == ([], [])
+    assert len(list(tmp_path.glob("settings.json.bak.*"))) == 1
+
+
+def test_backups_in_same_second_do_not_overwrite(tmp_path: Path) -> None:
+    mod = load_module()
+    settings = tmp_path / "settings.json"
+    for content in ("one", "two", "three"):
+        settings.write_text(content, encoding="utf-8")
+        mod.backup_settings(settings)
+    assert sorted(p.read_text(encoding="utf-8") for p in tmp_path.glob("settings.json.bak.*")) == ["one", "three", "two"]
+
+
+def test_replace_allow_can_skip_backup(tmp_path: Path) -> None:
+    mod = load_module()
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"permissions": {"allow": ["wide"]}}), encoding="utf-8")
+    mod.replace_allow(settings, ["wide"], ["narrow"], tag=TAG, backup=False)
+    assert not list(tmp_path.glob("settings.json.bak.*"))

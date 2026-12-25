@@ -5,13 +5,14 @@
 """
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import duckdb
 import pytest
 
 from vangogh.admin.services import tables_svc
-from vangogh.common.errors import BusinessDbUnavailable
+from vangogh.common.errors import BusinessDbUnavailable, TableNotFound
 
 
 @pytest.fixture
@@ -38,7 +39,7 @@ def tmp_business_duckdb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
 
 
 def test_list_business_tables_happy_path(tmp_business_duckdb: Path):
-    rows = tables_svc.list_business_tables()
+    rows = asyncio.run(tables_svc.list_business_tables())
     # 按 (schema, name) 升序，且只返回 allowed_schemas 内的 BASE TABLE
     assert rows == [
         {"name": "t_alpha", "schema": "main"},
@@ -61,7 +62,7 @@ def test_list_business_tables_empty_allowed_returns_empty(
         ),
     )
     # 空 allowed_schemas 不应退化为列全库，避免跨 schema 信息泄漏
-    assert tables_svc.list_business_tables() == []
+    assert asyncio.run(tables_svc.list_business_tables()) == []
 
 
 def test_list_business_tables_filters_by_allowed_schemas(
@@ -85,7 +86,7 @@ def test_list_business_tables_filters_by_allowed_schemas(
             allowed_schemas=["main"],
         ),
     )
-    rows = tables_svc.list_business_tables()
+    rows = asyncio.run(tables_svc.list_business_tables())
     assert rows == [{"name": "in_main", "schema": "main"}]
 
 
@@ -99,4 +100,22 @@ def test_list_business_tables_db_unavailable(monkeypatch: pytest.MonkeyPatch, tm
         BusinessDuckdbCfg(database=""),
     )
     with pytest.raises(BusinessDbUnavailable):
-        tables_svc.list_business_tables()
+        asyncio.run(tables_svc.list_business_tables())
+
+
+def test_introspect_table_reads_comment_and_nullability(tmp_business_duckdb: Path):
+    con = duckdb.connect(str(tmp_business_duckdb))
+    con.execute("CREATE TABLE main.t_doc(id INT NOT NULL, name VARCHAR)")
+    con.execute("COMMENT ON COLUMN main.t_doc.name IS '名称'")
+    con.close()
+    out = asyncio.run(tables_svc.introspect_business_table("t_doc"))
+    assert out["schema"] == "main" and out["source"] == "local"
+    assert [(c["name"], c["cn_name"], c["nullable"]) for c in out["columns"]] == [
+        ("id", "", False),
+        ("name", "名称", True),
+    ]
+
+
+def test_introspect_unknown_table(tmp_business_duckdb: Path):
+    with pytest.raises(TableNotFound):
+        asyncio.run(tables_svc.introspect_business_table("nope"))

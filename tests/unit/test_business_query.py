@@ -12,6 +12,7 @@ import duckdb
 import pytest
 
 from vangogh.admin.services import tables_svc
+from vangogh.common import business_duckdb
 from vangogh.common.errors import (
     BackendSqlError,
     BusinessDbUnavailable,
@@ -99,7 +100,7 @@ def test_run_query_timeout(tmp_business_duckdb: Path, monkeypatch: pytest.Monkey
     """模拟同步执行卡住，asyncio.wait_for 触发 QueryTimeout。"""
     import time
 
-    def _slow(sql: str, limit: int, cancel=None):
+    def _slow(sql, args, max_rows, cancel=None):
         time.sleep(0.5)
         return [], [], False
 
@@ -117,7 +118,7 @@ def test_run_query_timeout(tmp_business_duckdb: Path, monkeypatch: pytest.Monkey
             row_limit=10,
         ),
     )
-    monkeypatch.setattr(tables_svc, "_run_query_with_limit", _slow)
+    monkeypatch.setattr(business_duckdb, "_run_select_sync", _slow)
 
     with pytest.raises(QueryTimeout):
         asyncio.run(tables_svc.run_business_query("SELECT 1"))

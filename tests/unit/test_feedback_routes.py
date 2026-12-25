@@ -83,6 +83,7 @@ async def test_resolve_route_passes_scope_and_serializes(monkeypatch):
     assert captured["channel"] == "admin_web"
     assert captured["decisions"][0] == {
         "candidate_id": None, "decision": "accept", "reason": None,
+        "note": None, "edits": None,
     }
     assert resp["accepted_candidate_count"] == 2
     assert resp["candidate_count"] == 3
@@ -162,3 +163,21 @@ def test_accepted_count_four_branches():
         )
         == 1
     )
+
+
+def test_resolve_req_accepts_revision_and_forbids_unknown_edit_field():
+    """审批修正请求体：只开放 summary / diff_or_new，结构化字段（asset_payload）422。"""
+    from pydantic import ValidationError
+
+    req = FeedbackResolveReq(
+        decisions=[
+            CandidateDecisionReq(
+                decision="accept", note="补充", edits={"summary": "新概要"}
+            )
+        ]
+    )
+    dumped = req.decisions[0].model_dump()
+    assert dumped["note"] == "补充"
+    assert dumped["edits"] == {"summary": "新概要", "diff_or_new": None}
+    with pytest.raises(ValidationError):
+        CandidateDecisionReq(decision="accept", edits={"asset_payload": {"x": 1}})

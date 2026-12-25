@@ -1,7 +1,7 @@
 """check_role_reachability handler 行为：
 
 - 全可达：tables_ok 列出所有 ACL 表，tables_unreachable 为空
-- 部分不可达：把 backend 错误码 + hint + fix_command 收集到 tables_unreachable
+- 部分不可达：把 backend 错误码 + hint 收集到 tables_unreachable
 - 一张表的失败不阻止其它表继续探针（容错）
 
 handler 依赖 resolve_role / load_role_acl / execute_select，单测全部 monkeypatch
@@ -90,9 +90,10 @@ def test_mixed_reachability_carries_hint(patched):
     entry = result["tables_unreachable"][0]
     assert entry["table"] == "missing_two"
     assert entry["code"] == "BACKEND_TABLE_MISSING"
-    # hint / fix_command 来自 BackendTableMissing.details，应当一并透传
+    # hint 来自 BackendTableMissing.details，应当一并透传
     assert entry.get("hint")
-    assert entry.get("fix_command") == "/vangogh:doctor"
+    # 服务端不再下发具体客户端命令（两套客户端命令名不同）
+    assert "fix_command" not in entry
 
 
 def test_one_failure_does_not_short_circuit(patched):
@@ -160,3 +161,46 @@ def test_remote_table_probes_config_not_local(patched):
     (entry,) = result["tables_unreachable"]
     assert entry["table"] == "fact_remote"
     assert entry["code"] == "DATA_SOURCE_UNAVAILABLE"
+
+
+def test_probes_run_concurrently_with_cap(patched):
+    """本地表并发探测，同时在跑的不超过 PROBE_CONCURRENCY。"""
+    tables = {f"t{i}": ["*"] for i in range(10)}
+    acl = _FakeACL(allowed_tables=tables)
+    state = {"now": 0, "peak": 0}
+
+    async def fake_load_acl(session, role):
+        return acl
+
+    async def fake_execute(sql):
+        state["now"] += 1
+        state["peak"] = max(state["peak"], state["now"])
+        await asyncio.sleep(0.01)
+        state["now"] -= 1
+        return [], []
+
+    patched.setattr(mcp_handlers, "load_role_acl", fake_load_acl)
+    patched.setattr(mcp_handlers, "execute_select", fake_execute)
+    result = _run(check_role_reachability(None, None, RoleScopedReq(role_code="r")))
+    assert len(result["tables_ok"]) == 10
+    assert 1 < state["peak"] <= mcp_handlers.PROBE_CONCURRENCY
+
+
+def test_probe_total_timeout_marks_slow_tables(patched):
+    """总时限到了还没回来的表标 PROBE_TIMEOUT，其余照常返回。"""
+    acl = _FakeACL(allowed_tables={"fast": ["*"], "stuck": ["*"]})
+
+    async def fake_load_acl(session, role):
+        return acl
+
+    async def fake_execute(sql):
+        if "stuck" in sql:
+            await asyncio.sleep(10)
+        return [], []
+
+    patched.setattr(mcp_handlers, "load_role_acl", fake_load_acl)
+    patched.setattr(mcp_handlers, "execute_select", fake_execute)
+    patched.setattr(mcp_handlers, "PROBE_TOTAL_TIMEOUT_S", 0.05)
+    result = _run(check_role_reachability(None, None, RoleScopedReq(role_code="r")))
+    assert result["tables_ok"] == ["fast"]
+    assert [(e["table"], e["code"]) for e in result["tables_unreachable"]] == [("stuck", "PROBE_TIMEOUT")]

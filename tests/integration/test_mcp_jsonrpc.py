@@ -11,29 +11,10 @@ from __future__ import annotations
 
 import json
 
-import pytest
 from fastapi.testclient import TestClient
 
-from vangogh.common.auth import TokenCtx
-from vangogh.gateway import server as server_mod
 from vangogh.gateway.mcp_handlers import TOOL_REGISTRY
 from vangogh.gateway.server import app as gateway_app
-
-
-@pytest.fixture
-def authed_client():
-    """跳过真正的 DB 鉴权，注入一个伪 TokenCtx。"""
-
-    async def _fake_auth():
-        return (
-            TokenCtx(token_id=1, token_hash="t", user_label="tester", role_pack_ids=frozenset()),
-            None,
-        )
-
-    gateway_app.dependency_overrides[server_mod._auth_dep] = _fake_auth
-    with TestClient(gateway_app) as c:
-        yield c
-    gateway_app.dependency_overrides.pop(server_mod._auth_dep, None)
 
 
 def _jsonrpc(client, body):
@@ -64,6 +45,7 @@ def test_trace_id_in_error_body_on_rest_401():
 def test_rate_limited_response_carries_headers():
     """error_response 工具函数对 429 必须设置 Retry-After 与 X-RateLimit-Remaining 头。"""
     from fastapi import Request
+
     from vangogh.common.errors import RateLimited
     from vangogh.gateway.middleware import error_response
 
@@ -120,6 +102,39 @@ def test_mcp_initialize(authed_client):
     assert result["serverInfo"]["name"] == "vangogh"
 
 
+def test_mcp_initialize_returns_instructions(authed_client):
+    from vangogh.gateway.instructions import ROLE_CODE_RULE
+
+    r = _jsonrpc(authed_client, {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}},
+    })
+    result = r.json()["result"]
+    assert result["protocolVersion"] == "2025-06-18"
+    assert ROLE_CODE_RULE in result["instructions"]
+
+
+def test_mcp_initialize_unknown_version_not_echoed(authed_client):
+    """不认识的版本不能原样回，否则客户端以为我们支持它；回我们支持的最新版本。"""
+    from vangogh.gateway.mcp_jsonrpc import PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS
+
+    for bogus in ("2099-01-01", "<script>", None):
+        r = _jsonrpc(authed_client, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": bogus, "capabilities": {}},
+        })
+        got = r.json()["result"]["protocolVersion"]
+        assert got == PROTOCOL_VERSION and got in SUPPORTED_PROTOCOL_VERSIONS
+
+
+def test_mcp_tools_list_carries_annotations(authed_client):
+    r = _jsonrpc(authed_client, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    tools = {t["name"]: t for t in r.json()["result"]["tools"]}
+    assert tools["run_query"]["annotations"]["readOnlyHint"] is True
+    assert tools["submit_feedback"]["annotations"]["readOnlyHint"] is False
+    assert tools["run_query"]["inputSchema"]["additionalProperties"] is False
+
+
 def test_mcp_ping(authed_client):
     r = _jsonrpc(authed_client, {"jsonrpc": "2.0", "id": 42, "method": "ping"})
     assert r.status_code == 200
@@ -145,8 +160,9 @@ def test_mcp_tools_list_matches_registry(authed_client):
     names = {t["name"] for t in tools}
     # 关键工具必须都在
     assert {"run_query", "list_role_packs", "submit_feedback", "list_tables"}.issubset(names)
-    # 与 registry 数量一致
-    assert len(tools) == len(TOOL_REGISTRY)
+    # 与 registry 里「对模型可见」的工具一致；脚本专用工具不出现
+    assert names == {n for n, td in TOOL_REGISTRY.items() if td.model_visible}
+    assert "get_role_pack" not in names and "put_preference" not in names
     # 每条都有 description 与 inputSchema
     for t in tools:
         assert t["description"]
@@ -156,18 +172,15 @@ def test_mcp_tools_list_matches_registry(authed_client):
 
 # ---- tools/call ----
 
-def test_mcp_tools_call_unknown_tool_returns_isError(authed_client):
+def test_mcp_tools_call_unknown_tool_is_protocol_error(authed_client):
+    """未知工具是协议错误（规范 server/tools）：JSON-RPC -32602，不是 isError 结果。"""
     r = _jsonrpc(authed_client, {
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "nonexistent_tool", "arguments": {}},
     })
     assert r.status_code == 200
-    body = r.json()
-    result = body["result"]
-    assert result["isError"] is True
-    inner = json.loads(result["content"][0]["text"])
-    assert inner["error"]["code"] == "TOOL_NOT_FOUND"
-    assert "trace_id" in inner["error"]["details"]
+    err = r.json()["error"]
+    assert err["code"] == -32602 and "nonexistent_tool" in err["message"]
 
 
 def test_mcp_tools_call_bad_arguments_returns_isError(authed_client):
@@ -181,6 +194,20 @@ def test_mcp_tools_call_bad_arguments_returns_isError(authed_client):
     assert result["isError"] is True
     inner = json.loads(result["content"][0]["text"])
     assert inner["error"]["code"] == "BAD_REQUEST"
+
+
+def test_unknown_argument_rejected_on_both_transports(authed_client):
+    """不认识的参数两条通道都报同样的错，并列出可用参数名。"""
+    args = {"role_code": "r", "sql": "SELECT 1", "lmit": 5}
+    r = _jsonrpc(authed_client, {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "run_query", "arguments": args},
+    })
+    rpc_err = json.loads(r.json()["result"]["content"][0]["text"])["error"]
+    rest_err = authed_client.post("/mcp/v1/run_query", json=args).json()["error"]
+    for err in (rpc_err, rest_err):
+        assert err["code"] == "BAD_REQUEST" and err["fix_by"] == "model"
+        assert "lmit" in err["message"] and err["details"]["allowed_params"] == ["role_code", "sql"]
 
 
 # ---- 错误协议 ----
@@ -212,8 +239,20 @@ def test_mcp_bad_jsonrpc_version(authed_client):
 # ---- REST 与 MCP 共享 registry：schema 等价 ----
 
 def test_rest_and_mcp_share_tool_set(authed_client):
-    """openapi.json（REST 视角）和 tools/list（MCP 视角）的工具集合一致。"""
+    """tools/list（MCP 视角）= registry 里对模型可见的部分；REST 覆盖 registry 全部。"""
     r = _jsonrpc(authed_client, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     mcp_names = {t["name"] for t in r.json()["result"]["tools"]}
-    rest_names = set(TOOL_REGISTRY.keys())
-    assert mcp_names == rest_names
+    hidden = {n for n, td in TOOL_REGISTRY.items() if not td.model_visible}
+    assert hidden and mcp_names == set(TOOL_REGISTRY) - hidden
+
+
+def test_hidden_tool_unreachable_over_mcp_but_reachable_over_rest(authed_client):
+    """脚本专用工具：MCP 通道按不存在处理，REST 通道照常进入参数校验与 handler。"""
+    r = _jsonrpc(authed_client, {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "get_preference", "arguments": {}},
+    })
+    assert r.json()["error"]["code"] == -32602
+    # 传一个不认识的参数：REST 返回 BAD_REQUEST 说明路由和校验都走到了，不依赖数据库
+    rest = authed_client.post("/mcp/v1/get_preference", json={"bogus": 1}).json()
+    assert rest["error"]["code"] == "BAD_REQUEST"

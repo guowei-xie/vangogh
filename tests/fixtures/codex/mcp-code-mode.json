@@ -1,0 +1,14 @@
+{
+  "cli_version": "0.173.0",
+  "desktop_runtime_version": "0.171.0-alpha.13.2",
+  "cli": {
+    "type": "custom_tool_call",
+    "name": "exec",
+    "input": "const t=ALL_TOOLS.find(x=>x.name===\"mcp__vangogh__list_role_packs\"); if(t){const r=await tools[t.name]({});text(r)}else{text(\"工具不可用\")}"
+  },
+  "desktop_runtime": {
+    "type": "custom_tool_call",
+    "name": "exec",
+    "input": "const tool = ALL_TOOLS.find(({name}) => name === \"mcp__vangogh__list_role_packs\"); if (tool) text(await tools[tool.name]({})); else text(\"Tool unavailable\");"
+  }
+}

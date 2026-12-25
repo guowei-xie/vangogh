@@ -113,16 +113,17 @@ def test_feedback_material_routes_contract():
     assert expected.issubset(paths)
 
 
-def test_mcp_feedback_material_tools_registered():
+def test_mcp_feedback_material_tools_removed():
+    """运营工具已从网关下线，素材与提案只走运营后台。"""
     from vangogh.gateway.mcp_handlers import TOOL_REGISTRY
 
-    expected = {
+    removed = {
         "list_feedback_materials",
         "get_feedback_material",
         "propose_from_feedback_material",
         "archive_feedback_material",
     }
-    assert expected.issubset(TOOL_REGISTRY)
+    assert not (removed & set(TOOL_REGISTRY))
 
 
 def test_role_pack_models_shape():

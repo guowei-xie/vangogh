@@ -7,11 +7,9 @@ from __future__ import annotations
 
 from vangogh.admin.routes.change_proposals import create_change_proposal
 from vangogh.admin.schemas import CreateProposalReq
-from vangogh.admin.services import change_proposal_svc, feedback_material_svc
+from vangogh.admin.services import change_proposal_svc
 from vangogh.common.auth import TokenCtx
 from vangogh.common.models import ChangeProposal
-from vangogh.gateway import mcp_handlers
-from vangogh.gateway.mcp_handlers import ProposeFromFeedbackMaterialReq
 
 from .fake_db import FakeResult, FakeSession
 from .test_change_proposal_scope import _metric
@@ -59,33 +57,6 @@ async def test_direct_create_route_injects_logged_in_user(monkeypatch):
 
     # 直建提案在 draft 阶段没有 revision，这里不记就永远查不出是谁提的。
     assert captured["created_by"] == "ops-agent"
-
-
-# ---------------- MCP 入口 ----------------
-async def test_mcp_propose_uses_token_identity_not_agent_label(monkeypatch):
-    captured = {}
-
-    async def fake_propose_from_material(*args, **kwargs):
-        captured.update(kwargs)
-        return {"proposal_id": 1, "revision_id": 2}
-
-    monkeypatch.setattr(
-        feedback_material_svc, "propose_from_material", fake_propose_from_material
-    )
-    req = ProposeFromFeedbackMaterialReq(
-        material_id=11,
-        target_kind="metric",
-        target_code="mq_x",
-        kind="update",
-        payload={"name": "指标"},
-        agent_label="data-collector",
-    )
-
-    await mcp_handlers.propose_from_feedback_material(FakeSession(), _ctx(), req)
-
-    # 两者必须分离：客户端自报的标签不能冒充提交人。
-    assert captured["created_by"] == "谢国维"
-    assert captured["agent_label"] == "data-collector"
 
 
 # ---------------- 读出 ----------------

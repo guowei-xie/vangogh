@@ -12,6 +12,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
+from vangogh.common.business_duckdb import translate_duckdb_error
 from vangogh.common.errors import (
     BackendColumnMissing,
     BackendSqlError,
@@ -19,8 +20,7 @@ from vangogh.common.errors import (
     BusinessDbUnavailable,
     VangoghError,
 )
-from vangogh.gateway import business_db
-from vangogh.gateway.business_db import _translate_duckdb_error, execute_select
+from vangogh.gateway.business_db import execute_select
 
 
 @pytest.fixture
@@ -57,41 +57,41 @@ def _run(coro):
 
 def test_translate_table_missing():
     exc = duckdb.CatalogException("Catalog Error: Table with name nope does not exist!")
-    err = _translate_duckdb_error(exc)
+    err = translate_duckdb_error(exc)
     assert isinstance(err, BackendTableMissing)
     assert err.code == "BACKEND_TABLE_MISSING"
     assert err.http_status == 404
     details = err.to_dict()["details"]
     assert details["table"] == "nope"
-    # hint / fix_command 是 S9 加的"结构化处置建议"，调用方应该能直接拿到
+    # hint / fix_by 是给调用方的处置建议：改什么、该谁处理
     assert "hint" in details and details["hint"]
-    assert details.get("fix_command") == "/vangogh:doctor"
+    assert err.to_dict()["fix_by"] == "ops"
 
 
 def test_translate_column_missing():
     exc = duckdb.BinderException(
         'Binder Error: Referenced column "zzz" not found in FROM clause!'
     )
-    err = _translate_duckdb_error(exc)
+    err = translate_duckdb_error(exc)
     assert isinstance(err, BackendColumnMissing)
     assert err.code == "BACKEND_COLUMN_MISSING"
     details = err.to_dict()["details"]
     assert details["column"] == "zzz"
     assert "hint" in details and details["hint"]
-    assert details.get("fix_command") == "/vangogh:doctor"
+    assert err.to_dict()["fix_by"] == "ops"
 
 
 def test_translate_qualified_column_missing():
     """列**带表/别名前缀**时 DuckDB 换一种文案，同样要翻成 BACKEND_COLUMN_MISSING。
 
-    受限表重写（PRD §7.2.4）把表换成子查询后，`s.gmv` 这类最常见的写法命中的正是
+    受限表重写把表换成子查询后，`s.gmv` 这类最常见的写法命中的正是
     这条文案。漏掉它，被禁的列会以一句无法归类的 BackendSqlError 冒出来，
     query_service._reclassify_denied_column 也就没法把它翻回 FORBIDDEN_COLUMN。
     """
     exc = duckdb.BinderException(
         'Binder Error: Values list "s" does not have a column named "gmv"'
     )
-    err = _translate_duckdb_error(exc)
+    err = translate_duckdb_error(exc)
     assert isinstance(err, BackendColumnMissing)
     details = err.to_dict()["details"]
     assert details["column"] == "gmv"
@@ -100,7 +100,7 @@ def test_translate_qualified_column_missing():
 
 def test_translate_parser_error():
     exc = duckdb.ParserException("Parser Error: syntax error at or near \"SELEC\"")
-    err = _translate_duckdb_error(exc)
+    err = translate_duckdb_error(exc)
     assert isinstance(err, BackendSqlError)
     assert err.code == "BACKEND_SQL_ERROR"
     details = err.to_dict()["details"]
@@ -112,18 +112,18 @@ def test_translate_parser_error():
 def test_translate_binder_other_falls_back_to_sql_error():
     # 不带 "Referenced column" 文本的 BinderException → BackendSqlError 兜底。
     exc = duckdb.BinderException("Binder Error: some other binder issue")
-    err = _translate_duckdb_error(exc)
+    err = translate_duckdb_error(exc)
     assert isinstance(err, BackendSqlError)
 
 
 def test_translate_connection_error_unavailable():
     exc = duckdb.ConnectionException("Connection Error: cannot reach backend")
-    err = _translate_duckdb_error(exc)
+    err = translate_duckdb_error(exc)
     assert isinstance(err, BusinessDbUnavailable)
     assert err.http_status == 503
     details = err.to_dict()["details"]
     assert "hint" in details and details["hint"]
-    assert details.get("fix_command") == "/vangogh:doctor"
+    assert err.to_dict()["fix_by"] == "ops"
 
 
 def test_query_timeout_has_hint():

@@ -1,13 +1,11 @@
-"""双端 plugin layout 回归测试。
+"""claude-code 端 plugin layout 回归测试。
 
 核心保证（针对 0.1.0 回归）：
 - claude-code 端必须在 plugin 根目录提供 `.mcp.json`，否则 Claude Code 不会注册
   vangogh MCP server，data-collector 飞轮链路整体失效。
 - claude-code 端 plugin.json 不允许出现废弃的 `mcpServerConfig` 字段。
-- codex 端历来用 `.mcp.json`，本测试同步守护，避免误改。
-- 双端 plugin.json 各自必须是 strict semver；版本互相独立、不再与仓库根
-  `pyproject.toml` 绑定（pyproject.toml 版本属于服务端 / SDK，与客户端插件解耦）。
-  允许 pre-release 标签如 `0.1.4-codex.1`，用于单端独立发版。
+- 各端 plugin.json 必须是 strict semver；版本不与仓库根 `pyproject.toml` 绑定
+  （pyproject.toml 版本属于服务端 / SDK，与客户端插件解耦）。允许 pre-release 标签。
 - claude-code 端 hooks 命令必须使用 `${CLAUDE_PLUGIN_ROOT}` 作为路径变量
   （Claude Code 官方约定）。误用 `${PLUGIN_DIR}` 会导致变量不被展开、hook 静默失败、
   data-collector 整条飞轮链路在用户无感知的前提下失效。
@@ -43,17 +41,12 @@ def test_claude_code_plugin_has_mcp_json_at_root():
 
 
 def test_claude_code_plugin_json_has_no_deprecated_fields():
-    plugin_json = PLUGINS_ROOT / "claude-code" / "vangogh" / "plugin.json"
+    plugin_json = PLUGINS_ROOT / "claude-code" / "vangogh" / ".claude-plugin" / "plugin.json"
     data = json.loads(plugin_json.read_text(encoding="utf-8"))
     assert "mcpServerConfig" not in data, (
         "plugin.json 中的 `mcpServerConfig` 是非约定字段（0.1.0 历史遗留），"
         "Claude Code 不识别。改用 plugin 根目录的 .mcp.json。"
     )
-
-
-def test_codex_plugin_has_mcp_json_at_root():
-    mcp_json = PLUGINS_ROOT / "codex" / "vangogh" / ".mcp.json"
-    assert mcp_json.is_file(), f"{mcp_json} 必须存在"
 
 
 _CLAUDE_CODE_PLUGIN = PLUGINS_ROOT / "claude-code" / "vangogh"
@@ -87,7 +80,7 @@ def _load_claude_code_hooks() -> dict:
 
 def test_claude_code_plugin_json_only_uses_recognized_keys():
     """plugin.json 顶层不得出现 Claude Code 不识别的键（否则 manifest 非法、CC 部分加载）。"""
-    plugin_json = _CLAUDE_CODE_PLUGIN / "plugin.json"
+    plugin_json = _CLAUDE_CODE_PLUGIN / ".claude-plugin" / "plugin.json"
     data = json.loads(plugin_json.read_text(encoding="utf-8"))
     unknown = sorted(set(data) - _ALLOWED_PLUGIN_JSON_KEYS)
     assert not unknown, (
@@ -99,7 +92,7 @@ def test_claude_code_plugin_json_only_uses_recognized_keys():
 
 def test_claude_code_hooks_are_file_based_not_inline():
     """hooks 必须落在 hooks/hooks.json，而非 plugin.json inline（inline 在 CC 2.1.x 不注册）。"""
-    plugin_json = _CLAUDE_CODE_PLUGIN / "plugin.json"
+    plugin_json = _CLAUDE_CODE_PLUGIN / ".claude-plugin" / "plugin.json"
     data = json.loads(plugin_json.read_text(encoding="utf-8"))
     assert "hooks" not in data or isinstance(data["hooks"], str), (
         "plugin.json 不应内联 hooks 对象；省略 hooks 字段（自动发现 hooks/hooks.json）"
@@ -114,8 +107,7 @@ def test_claude_code_plugin_hooks_use_claude_plugin_root():
     Claude Code 只展开 ${CLAUDE_PLUGIN_ROOT} 作为 plugin 根目录变量。
     历史上误用 ${PLUGIN_DIR}（无展开，被当字面量传给 shell）会导致 hook
     命令报 "no such file or directory" 并静默失败——主流程无感知，
-    但 SessionStart / Stop / PreToolUse 三条 hook 全部失效，
-    data-collector 飞轮链路彻底死亡。
+    但 hook 全部失效（现在只剩 SessionStart：角色注入、偏好同步、自动更新都挂在它上面）。
     """
     hooks = _load_claude_code_hooks()
     assert hooks, "hooks/hooks.json 必须声明 hooks 段"
@@ -159,25 +151,34 @@ def test_claude_code_desktop_files_present():
 
 
 def test_claude_code_source_mcp_json_stays_template():
-    """源码树 .mcp.json 必须保持 ${VAR} 模板，绝不能把具体 URL/token 烘焙进源码。
+    """源码树 .mcp.json：地址保持 ${VAR} 模板（构建时替换成真实地址），token 由 headersHelper 现取。
 
-    桌面端「烘焙具体值」只发生在**安装后**的 ~/.vangogh/plugin/.mcp.json；
-    源码模板被 CLI 流程（环境变量替换）和构建管线依赖，一旦被具体值污染，
-    CLI 用户会连到错误网关、token 还会随仓库泄露。
+    配置里绝不能出现 token（以前把明文 token 写进 .mcp.json，每个会话重写一遍，
+    还留在 settings.json 的备份里）。headersHelper 每次连接运行 scripts/mcp_headers.sh 读
+    ~/.vangogh/token；Claude Code 会剥掉 helper 环境里名字含 TOKEN 的变量，所以只能读文件。
     """
     mcp = json.loads((_CLAUDE_CODE_PLUGIN / ".mcp.json").read_text(encoding="utf-8"))
     server = mcp["mcpServers"]["vangogh"]
     assert server["url"] == "${VANGOGH_GATEWAY_URL}/mcp/v1", (
         "源码 .mcp.json 的 url 必须保持 ${VANGOGH_GATEWAY_URL} 模板"
     )
-    assert server["headers"]["Authorization"] == "Bearer ${VANGOGH_TOKEN}", (
-        "源码 .mcp.json 的 Authorization 必须保持 ${VANGOGH_TOKEN} 模板"
+    assert "headers" not in server, "token 不许写进 .mcp.json：改用 headersHelper"
+    assert server["headersHelper"] == 'sh "${CLAUDE_PLUGIN_ROOT}/scripts/mcp_headers.sh"'
+    assert (_CLAUDE_CODE_PLUGIN / "scripts" / "mcp_headers.sh").is_file()
+    assert isinstance(server.get("timeout"), int) and server["timeout"] >= 45000, (
+        "要给 MCP 工具设超时，且大于服务端最长约 40 秒的查询时限"
     )
+
+
+def test_claude_code_manifest_only_under_claude_plugin_dir():
+    """描述文件的真源只在 .claude-plugin/；根目录那份由构建生成（给旧版更新器），源码树里不许有。"""
+    assert (_CLAUDE_CODE_PLUGIN / ".claude-plugin" / "plugin.json").is_file()
+    assert not (_CLAUDE_CODE_PLUGIN / "plugin.json").exists()
 
 
 def test_plugin_versions_are_strict_semver():
     candidates = {
-        "claude-code": PLUGINS_ROOT / "claude-code" / "vangogh" / "plugin.json",
+        "claude-code": PLUGINS_ROOT / "claude-code" / "vangogh" / ".claude-plugin" / "plugin.json",
         "codex": PLUGINS_ROOT / "codex" / "vangogh" / ".codex-plugin" / "plugin.json",
     }
     versions = {}
@@ -196,9 +197,6 @@ def test_plugin_versions_are_strict_semver():
 # 省略一个端会变成不可见的漏洞：新增端或某端改变态度时没有任何东西提醒加宽门禁。
 _ALLOWED_TOOLS_REQUIRED = {
     "claude-code": True,
-    # Codex 的审批走 ~/.codex/config.toml 的 approval_policy，不认 command frontmatter
-    # 的 allowed-tools；本轮免审引导也只做了 claude-code 与运营 skill 两端。
-    "codex": False,
 }
 
 
@@ -224,7 +222,7 @@ def test_commands_declare_allowed_tools() -> None:
     """要求声明的端，每个 command 都必须在 frontmatter 里写 allowed-tools。
 
     command 正文是插件自带的固定 bash 脚本（trampoline + python3/curl），不是模型自由
-    构造的命令；不声明的话用户每跑一次 /vangogh doctor 之类都要点一遍授权确认——
+    构造的命令；不声明的话用户每跑一次 /vangogh:doctor 之类都要点一遍授权确认——
     业务用户面对连续弹窗容易疲劳点同意或误点拒绝。新增 command 时漏掉这行不会报错，
     只会安静地把弹窗加回来，所以在这里设门禁。
     """

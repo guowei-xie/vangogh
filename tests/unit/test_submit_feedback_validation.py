@@ -234,3 +234,11 @@ def test_expected_outcome_length_capped():
     with pytest.raises(VangoghError) as exc:
         _validate_session_context(_req(expected_outcome="y" * (_EXPECTED_OUTCOME_MAX_LEN + 1)))
     assert exc.value.code == "FEEDBACK_OUTCOME_TOO_LONG"
+
+
+@pytest.mark.parametrize("field", ["summary", "diff_or_new"])
+def test_non_text_field_rejected(field):
+    with pytest.raises(VangoghError) as exc:
+        _validate_feedback_candidates([_candidate(**{field: {"sql": "SELECT 1"}})])
+    assert exc.value.code == "FEEDBACK_BAD_SHAPE"
+    assert exc.value.details["fields"] == [field]

@@ -31,9 +31,9 @@ KNOWN_AUDIT_WRITERS: dict[tuple[str, str], tuple[CallSource | None, str]] = {
         None,
         "通用写入函数，来源取决于调用方给的 data_app_id / token_hash / tool",
     ),
-    ("gateway/tool_audit.py", "invoke_tool"): (
+    ("gateway/tool_audit.py", "_write"): (
         CallSource.CLIENT,
-        "MCP 工具的统一包装层，token_hash 恒来自客户端 ctx",
+        "MCP 工具的统一包装层（invoke_tool 调它写审计），token_hash 恒来自客户端 ctx",
     ),
     ("gateway/query_service.py", "run_guarded_select"): (
         None,

@@ -53,6 +53,50 @@ async def test_list_user_role_packs_only_lists_active_packs():
     assert "vangogh_role_packs.status = 'active'" in sql
 
 
+def _pack(id_: int, code: str, current: str | None):
+    from vangogh.common.models import RolePack
+
+    return RolePack(id=id_, code=code, name=code, description="", status="active",
+                    current_version=current)
+
+
+async def test_list_role_packs_reports_pinned_version_like_get_role_pack():
+    """固定了版本的 token：问版本的接口要报固定版本，和下载接口给的一致。"""
+    from .fake_db import FakeResult, FakeSession
+
+    session = FakeSession([
+        FakeResult([_pack(1, "a", "v3"), _pack(2, "b", "v9")]),
+        FakeResult([(1, "v1")]),                          # token 在角色 a 上固定了 v1
+        FakeResult([(1, "v1"), (1, "v3"), (2, "v9")]),    # 存在的版本行
+    ])
+    out = await list_user_role_packs(session, frozenset({1, 2}), token_id=5)  # type: ignore[arg-type]
+    assert {r["code"]: r["current_version"] for r in out} == {"a": "v1", "b": "v9"}
+
+
+async def test_list_role_packs_skips_roles_without_usable_version():
+    from .fake_db import FakeResult, FakeSession
+
+    session = FakeSession([
+        FakeResult([_pack(1, "never_released", None), _pack(2, "ok", "v2"), _pack(3, "orphan", "v7")]),
+        FakeResult([]),
+        FakeResult([(2, "v2")]),  # orphan 的 v7 版本行不存在
+    ])
+    out = await list_user_role_packs(session, frozenset({1, 2, 3}), token_id=5)  # type: ignore[arg-type]
+    assert [r["code"] for r in out] == ["ok"]
+
+
+async def test_dangling_pin_falls_back_to_current_version():
+    from .fake_db import FakeResult, FakeSession
+
+    session = FakeSession([
+        FakeResult([_pack(1, "a", "v3")]),
+        FakeResult([(1, "v0-deleted")]),
+        FakeResult([(1, "v3")]),
+    ])
+    out = await list_user_role_packs(session, frozenset({1}), token_id=5)  # type: ignore[arg-type]
+    assert out[0]["current_version"] == "v3"
+
+
 # ---------------- archive_role_pack ----------------
 
 def _scalar(value) -> MagicMock:

@@ -8,8 +8,6 @@ import importlib.util
 import sys
 from pathlib import Path
 
-import pytest
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = REPO_ROOT / "plugins" / "_shared" / "windows_compat.py"
 
@@ -94,3 +92,53 @@ def test_force_utf8_io_handles_streams_without_reconfigure(monkeypatch) -> None:
     monkeypatch.setattr(sys, "stderr", Bare())
     monkeypatch.setattr(sys, "stdin", Bare())
     mod.force_utf8_io()  # 不抛即通过
+
+
+# ---- shell 侧：vangogh_detect_python ----
+
+SHELL_COMPAT = REPO_ROOT / "plugins" / "_shared" / "windows_compat.sh"
+
+
+def _fake_exe(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _detect(env: dict[str, str]):
+    import subprocess
+
+    return subprocess.run(["bash", "-c", f'. "{SHELL_COMPAT}"; vangogh_detect_python'],
+                          capture_output=True, text=True, env=env, check=False)
+
+
+def test_detect_python_is_literal_python3_off_windows(tmp_path: Path) -> None:
+    """mac / linux 一律返回字面量 python3，不探测、不看 VANGOGH_PYTHON：命令形式不能因机器而异。"""
+    res = _detect({"PATH": "/usr/bin:/bin", "VANGOGH_PYTHON": str(tmp_path / "other-python")})
+    assert res.returncode == 0 and res.stdout.strip() == "python3"
+
+
+def test_detect_python_rejects_store_stub_and_uses_py_launcher(tmp_path: Path) -> None:
+    """Windows：python3 是应用商店占位程序（WindowsApps 下，无输出、退出码 49）时不能选它，改走 py -3。"""
+    real = _fake_exe(tmp_path / "Python311" / "python.exe", 'echo "Python 3.11.9"')
+    stub_dir = tmp_path / "WindowsApps"
+    _fake_exe(stub_dir / "python3", "exit 49")
+    _fake_exe(stub_dir / "python.exe", "exit 49")
+    launcher = tmp_path / "launcher"
+    _fake_exe(launcher / "py", f'echo "{real}"')
+    env = {"PATH": f"{stub_dir}:{launcher}:/usr/bin:/bin", "WINDIR": "C:\\Windows"}
+    res = _detect(env)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == str(real)
+
+
+def test_detect_python_fails_with_guidance_when_only_stub(tmp_path: Path) -> None:
+    """只有占位程序时要失败并给出引导，不能把占位程序交给下游（那样每条命令都静默失败）。"""
+    stub_dir = tmp_path / "WindowsApps"
+    _fake_exe(stub_dir / "python3", "exit 49")
+    _fake_exe(tmp_path / "quiet" / "python.exe", "exit 49")  # 不在 WindowsApps 下、但同样没有版本输出
+    env = {"PATH": f"{stub_dir}:{tmp_path / 'quiet'}:/bin", "WINDIR": "C:\\Windows"}
+    res = _detect(env)
+    assert res.returncode == 1 and res.stdout.strip() == ""
+    assert "未找到可用 Python 解释器" in res.stderr

@@ -3,7 +3,8 @@
 - get_preference: 未初始化返 empty / 命中 local_version 返 not_modified / 否则返完整内容
 - put_preference: 首次写入要求 base_version=0 / 乐观锁 base_version 不匹配 → PREF_CONFLICT
 - put_preference: 内容未变 → unchanged，不递增 version
-- put_preference: 超过 20KB → PREF_TOO_LARGE
+- put_preference: 内容与服务端相同 → unchanged（不论 base_version）
+- put_preference: 超过 1000 字 → PREF_TOO_LARGE
 
 Handler 内只动 session 行为；用 MagicMock 模拟 SQLAlchemy 调用链，跟
 test_feedback_e2e 同一套路；避免引入真实 DB。
@@ -137,7 +138,8 @@ def test_put_preference_conflict_on_stale_base_version():
         )
     assert exc.value.code == "PREF_CONFLICT"
     assert exc.value.details["server_version"] == 4
-    assert exc.value.details["server_content"] == "# server"
+    # 不带服务端原文：偏好是个人语料，错误体会进日志；客户端冲突后自己 get_preference
+    assert "server_content" not in exc.value.details
 
 
 def test_put_preference_unchanged_skips_version_bump():
@@ -157,8 +159,21 @@ def test_put_preference_unchanged_skips_version_bump():
     session.commit.assert_not_called()
 
 
+def test_put_preference_same_content_with_stale_base_is_unchanged():
+    """首次同步时客户端 base_version=0，两边内容一样不该判冲突。"""
+    row = _pref_row(7, "# same", 9)
+    session = _session_with(_scalar(row))
+    resp = _run(
+        put_preference(
+            session, _ctx(), PutPreferenceReq(content="# same", base_version=0, source_client="claude")
+        )
+    )
+    assert resp["status"] == "unchanged" and resp["version"] == 9
+    session.commit.assert_not_called()
+
+
 def test_put_preference_too_large_rejected():
-    big = "x" * (20 * 1024 + 1)
+    big = "字" * 1001
     session = AsyncMock()
     with pytest.raises(VangoghError) as exc:
         _run(

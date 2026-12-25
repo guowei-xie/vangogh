@@ -146,3 +146,39 @@ def test_data_source_api_key_file_missing_raises(tmp_path: Path) -> None:
     )
     with pytest.raises(FileNotFoundError):
         cfg.resolve_api_key()
+
+
+def test_business_engine_defaults_to_duckdb(tmp_path: Path, monkeypatch) -> None:
+    """0.1.0 的配置没有 [business_db] 段，升级后照常用 DuckDB。"""
+    loaded = _load_from_ini(
+        tmp_path, monkeypatch, "[business_duckdb]\ndatabase = /x.duckdb\nrow_limit = 7\n"
+    )
+    assert loaded.business_db.engine == "duckdb"
+    assert loaded.business_limits.row_limit == 7
+
+
+def test_business_engine_mysql_uses_mysql_limits(tmp_path: Path, monkeypatch) -> None:
+    loaded = _load_from_ini(
+        tmp_path,
+        monkeypatch,
+        "[business_db]\nengine = mysql\n[business_duckdb]\nrow_limit = 7\n"
+        "[business_mysql]\nhost = h\ndatabase = d\nrow_limit = 9\n",
+    )
+    assert loaded.business_limits is loaded.business_mysql
+    assert loaded.business_limits.row_limit == 9
+
+
+def test_mysql_section_without_engine_fails_fast(tmp_path: Path, monkeypatch) -> None:
+    """只配了 [business_mysql] 却没选引擎：启动即报错，不让每次查询都 503。"""
+    with pytest.raises(ValueError, match="engine = mysql"):
+        _load_from_ini(tmp_path, monkeypatch, "[business_mysql]\nhost = h\n")
+
+
+def test_unknown_business_engine_rejected(tmp_path: Path, monkeypatch) -> None:
+    with pytest.raises(ValueError):
+        _load_from_ini(tmp_path, monkeypatch, "[business_db]\nengine = oracle\n")
+
+
+def test_data_source_unknown_dialect_fails_fast(tmp_path: Path, monkeypatch) -> None:
+    with pytest.raises(ValueError, match="未知的 sqlglot 方言"):
+        _load_from_ini(tmp_path, monkeypatch, "[data_source.example]\ndialect = duckbd\n")

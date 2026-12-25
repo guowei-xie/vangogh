@@ -7,7 +7,7 @@ scripts/build_plugin_release.sh 又刷新了卡片，脚本改了目录名 / tar
 要等到某个分析师下载不到包才会被发现。
 
 只断言「字面量在脚本里出现」而不解析 shell：脚本里这些值散在 build_one 的位置
-实参里（见 build_plugin_release.sh 的四个 target 分支），逐字包含足以抓住改名，
+实参里（见 build_plugin_release.sh 的各 target 分支），逐字包含足以抓住改名，
 再精确就要在测试里重写一份 shell 解析器。
 """
 from __future__ import annotations
@@ -62,3 +62,18 @@ def test_layout_keys_are_exactly_the_documented_three():
             "latest_filename",
             "install_doc_filename",
         }, f"{channel} 的布局字段集合变了：{sorted(layout)}"
+
+
+def test_all_target_builds_every_channel(script_text: str):
+    """``all`` 必须覆盖后台登记的每个渠道。
+
+    两套插件共用 plugins/_shared：rollout 只跑 ``all``，漏掉某个渠道时，改了共用脚本
+    只会发出一套，另一套静默停在旧版。
+    """
+    import re
+
+    for channel in CHANNEL_LAYOUT:
+        pattern = r'if \[\[ "\$TARGET" == "' + re.escape(channel) + r'"(?P<rest>[^\]]*)\]\]'
+        guard = re.search(pattern, script_text)
+        assert guard, f"找不到 {channel} 的构建分支"
+        assert '"all"' in guard.group("rest"), f"{channel} 没有包含在 all 里"

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-# 让单测可以直接 import 三端共享的识别模块。
+# 让单测可以直接 import 客户端共享模块（plugins/_shared）。
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SHARED_DIR = _REPO_ROOT / "plugins" / "_shared"
 if str(_SHARED_DIR) not in sys.path:

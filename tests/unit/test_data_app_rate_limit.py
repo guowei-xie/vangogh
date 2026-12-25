@@ -28,12 +28,12 @@ def test_bucket_enforces_given_limits():
 
 
 def test_check_rate_uses_rate_limit_config(monkeypatch: pytest.MonkeyPatch):
-    # MCP 通道回退 [rate_limit] 全局配置（默认 per_second=5）
-    monkeypatch.setattr(rate_limit, "_default", TokenBucket())
-    for _ in range(5):
-        rate_limit.check_rate("k2")
+    # MCP 通道用 [rate_limit] 全局配置（默认突发 10 次）
+    monkeypatch.setattr(rate_limit, "_mcp", rate_limit.BurstLimiter())
+    for _ in range(10):
+        rate_limit.check_rate("k2", hits_backend=True)
     with pytest.raises(RateLimited):
-        rate_limit.check_rate("k2")
+        rate_limit.check_rate("k2", hits_backend=True)
 
 
 def test_app_rate_shared_across_keys(monkeypatch: pytest.MonkeyPatch):
@@ -49,12 +49,12 @@ def test_app_rate_shared_across_keys(monkeypatch: pytest.MonkeyPatch):
 
 def test_app_bucket_isolated_from_mcp_bucket(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(rate_limit, "_external", TokenBucket())
-    monkeypatch.setattr(rate_limit, "_default", TokenBucket())
+    monkeypatch.setattr(rate_limit, "_mcp", rate_limit.BurstLimiter())
     # 打满应用桶后，MCP token 桶不受影响
     check_app_rate(9, per_second=1, per_minute=100)
     with pytest.raises(RateLimited):
         check_app_rate(9, per_second=1, per_minute=100)
-    rate_limit.check_rate("app:9")  # MCP 桶独立计数，同名键也不冲突
+    rate_limit.check_rate("app:9", hits_backend=True)  # MCP 桶独立计数，同名键也不冲突
 
 
 def test_resolve_app_limits_prefers_override_then_config(

@@ -645,3 +645,59 @@ def test_newline_after_block_is_preserved() -> None:
         template_code="tpl",
     )
     assert "GROUP BY term\nORDER BY term" in sql
+
+
+# --- 值位置的可选值校验 ------------------------------------
+
+_SIDE_SCHEMA = [{"name": "cost_side", "type": "string", "enum": ["operations", "market"], "default": "market"}]
+_SIDE_TPL = (
+    "SELECT * FROM t WHERE side = "
+    "{% if cost_side == 'operations' %}'ops_cost'{% else %}'mkt_cost'{% endif %} AND tag = '{{ cost_side }}'"
+)
+
+
+def test_value_param_outside_enum_is_rejected_not_silently_defaulted() -> None:
+    """把 operations 写成 ops：以前不报错，命中 else 分支，静默按 market 口径出数。"""
+    with pytest.raises(VangoghError) as ei:
+        render_sql(_SIDE_TPL, {"cost_side": "ops"}, _SIDE_SCHEMA, _POLICY, template_code="tpl")
+    err = ei.value
+    assert err.code == "TEMPLATE_PARAM_INVALID" and err.details["param"] == "cost_side"
+    assert err.details["allowed_sample"] == ["market", "operations"]
+
+
+def test_value_param_inside_enum_and_default_still_render() -> None:
+    assert "'ops_cost'" in render_sql(_SIDE_TPL, {"cost_side": "operations"}, _SIDE_SCHEMA, _POLICY, template_code="t")
+    assert "'mkt_cost'" in render_sql(_SIDE_TPL, {}, _SIDE_SCHEMA, _POLICY, template_code="t")
+    # 没声明 enum 的参数不受影响；可选参数不传也不受影响
+    schema = [{"name": "d", "type": "string"}, {"name": "k", "type": "string", "enum": ["a"]}]
+    sql = render_sql("SELECT * FROM t WHERE dt = '{{ d }}'{% if k %} AND k = '{{ k }}'{% endif %}",
+                     {"d": "anything"}, schema, _POLICY, template_code="t")
+    assert "'anything'" in sql and " AND k" not in sql
+
+
+def test_array_param_enum_checks_each_item() -> None:
+    schema = [{"name": "skus", "type": "array", "enum": ["a", "b"]}]
+    tpl = "SELECT * FROM t WHERE 1=1 {% if skus %}AND sku IN ({% for s in skus %}'{{ s }}'{% if not loop.last %},{% endif %}{% endfor %}){% endif %}"
+    assert "'a','b'" in render_sql(tpl, {"skus": ["a", "b"]}, schema, _POLICY, template_code="t").replace(" ", "")
+    with pytest.raises(VangoghError) as ei:
+        render_sql(tpl, {"skus": ["a", "zzz"]}, schema, _POLICY, template_code="t")
+    assert ei.value.code == "TEMPLATE_PARAM_INVALID"
+
+
+def test_legacy_template_checks_enum_too() -> None:
+    schema = [{"name": "side", "type": "string", "enum": ["operations", "market"]}]
+    assert "'market'" in render_sql("SELECT * FROM t WHERE s = :side", {"side": "market"}, schema, _POLICY, template_code="t")
+    with pytest.raises(VangoghError) as ei:
+        render_sql("SELECT * FROM t WHERE s = :side", {"side": "ops"}, schema, _POLICY, template_code="t")
+    assert ei.value.code == "TEMPLATE_PARAM_INVALID"
+
+
+def test_schema_default_must_be_inside_enum() -> None:
+    from vangogh.common.asset_validation import validate_params_schema
+
+    ok = {"sql": "SELECT '{{ a }}'", "params_schema": [{"name": "a", "type": "string", "enum": ["x", "y"], "default": "x"}]}
+    validate_params_schema(ok)
+    bad = {"sql": "SELECT '{{ a }}'", "params_schema": [{"name": "a", "type": "string", "enum": ["x", "y"], "default": "z"}]}
+    with pytest.raises(VangoghError) as ei:
+        validate_params_schema(bad)
+    assert "不在 .enum 可选值内" in ei.value.message

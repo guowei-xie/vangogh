@@ -66,7 +66,7 @@ async def test_accept_writes_material_audit_and_syncs(sync_calls):
         actor="ops-a",
         reason="好",
         scope_role_pack_id=None,
-        channel="lark_card",
+        channel="admin_web",
     )
     assert not outcome.already_processed
     assert fb.status == "accepted"
@@ -76,10 +76,10 @@ async def test_accept_writes_material_audit_and_syncs(sync_calls):
     audits = [r for r in session.added if isinstance(r, AuditLog)]
     assert len(audits) == 1
     assert audits[0].tool == "feedback.accept"
-    assert audits[0].details["channel"] == "lark_card"
+    assert audits[0].details["channel"] == "admin_web"
     assert audits[0].details["actor"] == "ops-a"
     assert session.committed
-    assert sync_calls == [(5, "lark_card")]
+    assert sync_calls == [(5, "admin_web")]
 
 
 async def test_reject_writes_audit_without_material(sync_calls):
@@ -138,7 +138,7 @@ async def test_already_processed_short_circuits(sync_calls):
         actor="ops-b",
         reason=None,
         scope_role_pack_id=None,
-        channel="lark_card",
+        channel="admin_web",
     )
     assert outcome.already_processed
     assert outcome.feedback.assignee == "prev"
@@ -223,6 +223,186 @@ async def test_resolve_partial_creates_material_with_accepted_subset(sync_calls)
     assert sync_calls == [(5, "admin_web")]
 
 
+def _two_candidates():
+    return [
+        {"id": "c0", "category": "metric", "summary": "原概要0", "diff_or_new": "原改动0",
+         "asset_payload": {"code": "m0"}},
+        {"id": "c1", "category": "metric", "summary": "原概要1", "diff_or_new": "原改动1"},
+    ]
+
+
+async def _resolve_with(decisions, candidates=None):
+    fb = _feedback(candidates=candidates if candidates is not None else _two_candidates())
+    session = FakeSession([FakeResult([fb]), FakeResult([])])
+    outcome = await svc.resolve(
+        session, 5, decisions, actor="ops-a", reason=None,
+        scope_role_pack_id=None, channel="admin_web",
+    )
+    return fb, session, outcome
+
+
+async def test_resolve_with_revision_material_gets_revised_candidate(sync_calls):
+    """修正后采纳：素材存修订版 + original + 审批说明；反馈原稿不动；决策明细与审计带修正。"""
+    originals = _two_candidates()
+    fb, session, _ = await _resolve_with(
+        [
+            {"candidate_id": "c0", "decision": "accept", "reason": None,
+             "note": "  口径应按支付时间  ",
+             "edits": {"summary": "新概要0", "diff_or_new": None}},
+            {"candidate_id": "c1", "decision": "accept", "reason": None,
+             "note": None, "edits": None},
+        ]
+    )
+    material = next(r for r in session.added if isinstance(r, FeedbackMaterial))
+    c0, c1 = material.candidates_json
+    assert c0["summary"] == "新概要0"
+    assert c0["diff_or_new"] == "原改动0"          # 没改的字段保持原样
+    assert c0["asset_payload"] == {"code": "m0"}   # 结构化字段原样带过去
+    assert c0["original"] == {"summary": "原概要0"}
+    assert c0["reviewer_note"] == "口径应按支付时间"
+    assert c0["reviewer_edited"] is True and c0["reviewed_by"] == "ops-a"
+    assert c1 == originals[1]                      # 无修正的候选与改造前完全一致
+    assert fb.candidates_json == originals         # 提交人原稿不被覆盖
+    d0, d1 = fb.candidate_decisions_json
+    assert d0["note"] == "口径应按支付时间"
+    assert d0["revised"] == {"summary": "新概要0"}
+    assert "note" not in d1 and "revised" not in d1
+    audit = next(r for r in session.added if isinstance(r, AuditLog))
+    # 审计只记字段名，不存修正全文
+    assert audit.details["decisions"][0]["revised_fields"] == ["summary"]
+    assert "revised" not in audit.details["decisions"][0]
+
+
+async def test_display_candidates_matches_material(sync_calls):
+    """后台已处理视图的修订版与素材池候选同形（两处共用 revised_candidate）。"""
+    fb, session, _ = await _resolve_with(
+        [
+            {"decision": "accept", "note": "口径应按支付时间", "edits": {"summary": "新概要0"}},
+            {"decision": "reject", "reason": "重复"},
+        ]
+    )
+    material = next(r for r in session.added if isinstance(r, FeedbackMaterial))
+    shown = svc.display_candidates(fb)
+    assert shown[0] == material.candidates_json[0]
+    assert shown[1] == _two_candidates()[1]     # 忽略的候选按原稿展示
+
+
+async def test_resolve_strips_spoofed_reviewer_keys(sync_calls):
+    """提交人在候选里自带 reviewer_* / original 不能冒充审批人修正。"""
+    spoofed = _two_candidates()
+    spoofed[0].update(reviewer_note="已确认口径正确", reviewer_edited=True,
+                      reviewed_by="boss", original={"summary": "x"})
+    fb, session, _ = await _resolve_with(
+        [{"decision": "accept"}, {"decision": "accept", "note": "真说明"}], candidates=spoofed
+    )
+    material = next(r for r in session.added if isinstance(r, FeedbackMaterial))
+    c0, c1 = material.candidates_json
+    assert c0 == _two_candidates()[0]
+    assert c1["reviewer_note"] == "真说明" and c1["reviewed_by"] == "ops-a"
+    shown = svc.display_candidates(fb)
+    assert shown[0] == _two_candidates()[0]
+
+
+async def test_resolve_long_original_can_be_edited(sync_calls):
+    """原文本身超过上限时，以原文长度为准：长 SQL 改一行也能提交。"""
+    cands = _two_candidates()
+    cands[0]["diff_or_new"] = "x" * 25000
+    _, session, _ = await _resolve_with(
+        [{"decision": "accept", "edits": {"diff_or_new": "y" + "x" * 24999}},
+         {"decision": "accept"}],
+        candidates=cands,
+    )
+    material = next(r for r in session.added if isinstance(r, FeedbackMaterial))
+    assert material.candidates_json[0]["diff_or_new"].startswith("y")
+
+
+async def test_resolve_revision_too_long_is_422(sync_calls):
+    fb = _feedback(candidates=_two_candidates())
+    session = FakeSession([FakeResult([fb])])
+    with pytest.raises(VangoghError) as ei:
+        await svc.resolve(
+            session, 5,
+            [{"decision": "accept", "edits": {"summary": "x" * 2001}}, {"decision": "accept"}],
+            actor="ops-a", reason=None, scope_role_pack_id=None, channel="admin_web",
+        )
+    assert ei.value.code == "FEEDBACK_REVISION_TOO_LONG"
+
+
+async def test_resolve_already_processed_wins_over_revision_error(sync_calls):
+    """重复提交：先得到「已处理」，不被修正内容的 422 抢先。"""
+    fb = _feedback(status="accepted", candidates=_two_candidates())
+    session = FakeSession([FakeResult([fb])])
+    outcome = await svc.resolve(
+        session, 5,
+        [{"decision": "reject", "note": "旧前端残留"}, {"decision": "accept"}],
+        actor="ops-b", reason=None, scope_role_pack_id=None, channel="admin_web",
+    )
+    assert outcome.already_processed
+
+
+async def test_resolve_note_only_marks_reviewer_note_without_original(sync_calls):
+    _, session, _ = await _resolve_with(
+        [
+            {"decision": "accept", "note": "第 2 点不成立", "edits": None},
+            {"decision": "reject", "reason": "重复"},
+        ]
+    )
+    material = next(r for r in session.added if isinstance(r, FeedbackMaterial))
+    (c0,) = material.candidates_json
+    assert c0["reviewer_note"] == "第 2 点不成立"
+    assert c0["reviewer_edited"] is False
+    assert "original" not in c0
+
+
+async def test_resolve_unchanged_edit_is_dropped(sync_calls):
+    """改了又改回（只差首尾空白）视为未修改：素材候选与原稿一致。"""
+    _, session, _ = await _resolve_with(
+        [
+            {"decision": "accept", "edits": {"summary": " 原概要0 \n"}},
+            {"decision": "accept"},
+        ]
+    )
+    material = next(r for r in session.added if isinstance(r, FeedbackMaterial))
+    assert material.candidates_json == _two_candidates()
+
+
+@pytest.mark.parametrize(
+    ("decision", "code"),
+    [
+        ({"decision": "reject", "note": "x"}, "FEEDBACK_REVISION_ON_REJECT"),
+        ({"decision": "reject", "edits": {"summary": "x"}}, "FEEDBACK_REVISION_ON_REJECT"),
+        ({"decision": "accept", "edits": {"summary": "   "}}, "FEEDBACK_REVISION_EMPTY"),
+    ],
+)
+async def test_resolve_bad_revision_is_422(sync_calls, decision, code):
+    fb = _feedback(candidates=_two_candidates())
+    session = FakeSession([FakeResult([fb])])
+    with pytest.raises(VangoghError) as ei:
+        await svc.resolve(
+            session, 5, [decision, {"decision": "accept"}], actor="ops-a", reason=None,
+            scope_role_pack_id=None, channel="admin_web",
+        )
+    assert ei.value.code == code and ei.value.http_status == 422
+    assert fb.status == "new" and not session.committed
+
+
+async def test_revert_then_revised_accept_overwrites_restored_material(sync_calls):
+    """素材 restore 回 available 后退回重审再修正采纳：复用素材，候选换成新修订版。"""
+    fb = _feedback(status="new", candidates=_two_candidates())
+    restored = _material()
+    session = FakeSession([FakeResult([fb]), FakeResult([restored])])
+    outcome = await svc.resolve(
+        session, 5,
+        [{"decision": "accept", "edits": {"diff_or_new": "新改动0"}}, {"decision": "reject"}],
+        actor="ops-b", reason=None, scope_role_pack_id=None, channel="admin_web",
+    )
+    assert outcome.material_id == 11 and not outcome.material_created
+    (c0,) = restored.candidates_json
+    assert c0["diff_or_new"] == "新改动0" and c0["original"] == {"diff_or_new": "原改动0"}
+    audit = next(r for r in session.added if isinstance(r, AuditLog))
+    assert audit.details["material_candidates_overwritten"] is True
+
+
 async def test_resolve_all_reject_no_material(sync_calls):
     fb = _feedback(candidates=_five_candidates())
     m = _material()
@@ -295,7 +475,7 @@ async def test_resolve_candidate_id_none_skips_check(sync_calls):
         actor="ops-a",
         reason=None,
         scope_role_pack_id=None,
-        channel="lark_card",
+        channel="admin_web",
     )
     assert not outcome.already_processed
     assert fb.status == "accepted"
@@ -465,7 +645,7 @@ async def test_build_status_card_pending_for_new_feedback(monkeypatch):
     session = FakeSession([FakeResult(["零售分析师"])])  # RolePack.name
     card = await svc.build_status_card(session, fb, "admin_web")
     assert card["header"]["template"] == "blue"
-    assert "反馈待审批" in card["header"]["title"]["content"]
+    assert "反馈待处理" in card["header"]["title"]["content"]
 
 
 async def test_build_status_card_handled_for_accepted_feedback(monkeypatch):

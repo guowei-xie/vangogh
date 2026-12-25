@@ -11,6 +11,8 @@ import asyncio
 
 import pytest
 
+from tests.unit import sqlite_business_db
+from tests.unit.fake_db import FakeResult, FakeSession
 from vangogh.common.errors import CrossSourceJoin, TableArchived
 from vangogh.common.models import AuditLog, TablesMeta
 from vangogh.common.sql_guard import RoleACL
@@ -22,7 +24,6 @@ from vangogh.gateway.query_service import (
     run_guarded_select,
 )
 from vangogh.gateway.remote_source import RemoteResult
-from tests.unit.fake_db import FakeResult, FakeSession
 
 
 def _meta_row(
@@ -76,7 +77,7 @@ def _capture_remote(monkeypatch, result: RemoteResult):
 
 def _fail_local(monkeypatch):
     async def boom(sql: str):
-        raise AssertionError("远程查询不应触达本地 DuckDB")
+        raise AssertionError("远程查询不应触达本地业务库")
 
     monkeypatch.setattr(query_service, "execute_select", boom)
 
@@ -125,6 +126,30 @@ def test_remote_table_routes_to_remote_executor(monkeypatch):
     assert ds["source_code"] == "example"
     assert ds["remote_request_id"] == "req-77"
     assert ds["stale_months"] == ["2026-08"]
+
+
+def test_remote_duckdb_double_quoted_identifiers_not_refused(monkeypatch):
+    """远程 DuckDB 源的双引号是标识符；选源前按 MySQL 宽松取表名时不能把它当成本地 SQL 拦掉。
+
+    回归：本地业务库的双引号拒绝曾放在共用解析入口，导致 远程源的 ``"col"`` 写法全被拒。
+    """
+    calls = _capture_remote(monkeypatch, _remote_result())
+    _fail_local(monkeypatch)
+    session = FakeSession(
+        [FakeResult([_meta_row("fact_order_cost", ["order_no", "cost_total"], "example")])]
+    )
+    asyncio.run(
+        run_guarded_select(
+            session,  # type: ignore[arg-type]
+            _ACTOR,
+            _REMOTE_ACL,
+            'SELECT "order_no", "cost_total" FROM fact_order_cost ORDER BY "order_no"',
+            "run_query",
+        )
+    )
+    (call,) = calls
+    assert call[0] == "example"
+    assert '"order_no"' in call[1]
 
 
 def test_remote_truncated_flag_merged(monkeypatch):
@@ -198,19 +223,10 @@ def test_self_join_same_remote_table_dedup(monkeypatch):
     assert out["source_meta"]["source"] == "example"
 
 
-def test_unregistered_table_stays_local(monkeypatch, tmp_path):
+def test_unregistered_table_stays_local(monkeypatch):
     """不在 TablesMeta 的表按既有行为走本地（ACL 已挡未授权表）。"""
-    import duckdb
-
-    db = tmp_path / "biz.duckdb"
-    con = duckdb.connect(str(db))
-    con.execute("CREATE TABLE main.t_local(id INT)")
-    con.execute("INSERT INTO main.t_local VALUES (1)")
-    con.close()
-    from vangogh.common.config import BusinessDuckdbCfg, get_config
-
-    monkeypatch.setattr(
-        get_config(), "business_duckdb", BusinessDuckdbCfg(database=str(db))
+    sqlite_business_db.install(
+        monkeypatch, ["CREATE TABLE t_local(id INT)", "INSERT INTO t_local VALUES (1)"]
     )
 
     async def no_remote(source_code: str, sql: str):
@@ -230,7 +246,8 @@ def test_unregistered_table_stays_local(monkeypatch, tmp_path):
     assert out["rows"] == [[1]]
     assert "source_meta" not in out
     (audit,) = [r for r in session.added if isinstance(r, AuditLog)]
-    assert audit.details is None  # 本地查询不追加 data_source 段
+    assert "data_source" not in (audit.details or {})  # 本地查询不追加 data_source 段
+    assert "sql" not in (audit.details or {})  # 默认不落 SQL 原文
 
 
 def test_remote_rows_are_masked(monkeypatch):

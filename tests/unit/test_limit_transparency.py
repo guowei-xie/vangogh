@@ -6,7 +6,14 @@ auto_limit_applied / auto_limit_truncated / effective_limit 三个字段
 """
 from __future__ import annotations
 
-from vangogh.common.sql_guard import validate_sql
+from functools import partial
+
+from vangogh.common import sql_guard as _sg
+
+# 本文件覆盖 DuckDB 方言路径（远程 DuckDB 源）；本地业务库的 MySQL 方言见
+# test_sql_guard_mysql.py。
+validate_sql = partial(_sg.validate_sql, dialect="duckdb")
+
 
 
 def test_no_limit_injects_default(ops_acl):

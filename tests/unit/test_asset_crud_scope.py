@@ -18,7 +18,7 @@ from vangogh.admin.routes.tables import (
     patch_table,
 )
 from vangogh.admin.schemas import TableMetaUpdateReq
-from vangogh.common.errors import VangoghError, ScopeDenied
+from vangogh.common.errors import ScopeDenied, VangoghError
 from vangogh.common.models import (
     MetricDef,
     RolePack,
@@ -370,3 +370,57 @@ async def test_enable_table_ok():
     out = await enable_table(name="ads_x", session=session, principal=_principal())
     assert out == {"ok": True}
     assert row.enabled is True
+
+
+# ---------------- 读收敛：他人专属系统提示词 ----------------
+class _SpReq(BaseModel):
+    code: str | None = None
+    name: str | None = None
+    content: str | None = None
+
+
+_SP_ROUTER = make_asset_router(
+    AssetCrudSpec(
+        prefix="/system-prompts",
+        label="系统提示词",
+        asset_kind="system_prompt",
+        model=SystemPromptDef,
+        req_create=_SpReq,
+        req_patch=_SpReq,
+        code_404="SYSTEM_PROMPT_NOT_FOUND",
+        code_409="SYSTEM_PROMPT_EXISTS",
+        detail_fields=("id", "code", "name"),
+    )
+)
+
+
+def _sp(id: int, code: str) -> SystemPromptDef:
+    return SystemPromptDef(id=id, code=code, name=code, content="c", enabled=True, content_hash="h")
+
+
+async def test_list_system_prompts_hides_foreign_role_prompt():
+    ep = _endpoint(_SP_ROUTER, "GET", "/system-prompts")
+    rows = [
+        _sp(1, "a__system_prompt"),
+        _sp(2, "b__system_prompt"),
+        _sp(3, "__platform_global__system_prompt"),
+    ]
+    session = FakeSession(results=[FakeResult(rows), FakeResult(["a"])])
+    out = await ep(archived=None, session=session, principal=_principal(bound=1))
+    assert [r["code"] for r in out] == ["a__system_prompt", "__platform_global__system_prompt"]
+
+
+async def test_get_foreign_role_prompt_is_404_for_scoped():
+    ep = _endpoint(_SP_ROUTER, "GET", "/system-prompts/{id}")
+    session = FakeSession(results=[FakeResult([_sp(2, "b__system_prompt")]), FakeResult(["a"])])
+    with pytest.raises(VangoghError) as ei:
+        await ep(id=2, session=session, principal=_principal(bound=1))
+    assert ei.value.http_status == 404
+
+
+async def test_list_system_prompts_unscoped_sees_all():
+    ep = _endpoint(_SP_ROUTER, "GET", "/system-prompts")
+    rows = [_sp(1, "a__system_prompt"), _sp(2, "b__system_prompt")]
+    session = FakeSession(results=[FakeResult(rows)])
+    out = await ep(archived=None, session=session, principal=_principal())
+    assert len(out) == 2

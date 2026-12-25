@@ -18,7 +18,7 @@ def test_codes_are_unique():
 
 
 def test_codes_count_matches_design():
-    # 权限码总数。增删权限模块时同步改这里与 PRD §6（沿革看 git log，别在此堆积）。
+    # 权限码总数。增删权限模块时同步改这里与（沿革看 git log，别在此堆积）。
     assert len(PERMISSION_CODES) == 30
 
 

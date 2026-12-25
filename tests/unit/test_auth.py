@@ -2,6 +2,7 @@ from datetime import datetime
 
 import pytest
 
+from tests.unit.fake_db import FakeSession
 from vangogh.common.auth import (
     TokenCtx,
     extract_bearer,
@@ -11,7 +12,6 @@ from vangogh.common.auth import (
     touch_last_used,
 )
 from vangogh.common.errors import RoleNotGranted, TokenInvalid
-from tests.unit.fake_db import FakeSession
 
 
 class _Result:
@@ -20,6 +20,13 @@ class _Result:
 
     def scalar_one_or_none(self):
         return self.row
+
+    def scalars(self):
+        # 角色校验失败时 resolve_role 会再查一次可用角色编码
+        return self
+
+    def all(self):
+        return ["ecom-ops-analyst"]
 
 
 class _CaptureSession:
@@ -63,8 +70,11 @@ async def test_resolve_role_requires_active_role_pack():
         role_pack_ids=frozenset({10}),
     )
 
-    with pytest.raises(RoleNotGranted):
+    with pytest.raises(RoleNotGranted) as exc:
         await resolve_role(session, ctx, "RP-OLD")  # type: ignore[arg-type]
+    # 列出可用角色，模型才能把写错的编码改对
+    assert exc.value.details["available_roles"] == ["ecom-ops-analyst"]
+    assert "ecom-ops-analyst" in exc.value.message
 
     sql = str(session.statements[0].compile(compile_kwargs={"literal_binds": True}))
     assert "vangogh_role_packs.status = 'active'" in sql

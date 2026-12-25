@@ -62,3 +62,39 @@ def test_client_rules_actually_compile_and_match():
             if sample is None:
                 continue
             assert re.search(pat, sample), f"{client_script} 规则 {name!r} 无法匹配示例 {sample!r}"
+
+
+def test_idcard_fully_masked_not_half_by_phone_rule():
+    """以前手机号规则先跑，身份证被遮掉中间 11 位、剩下一截明文。"""
+    from vangogh.common.masking import Masker
+
+    m = Masker()
+    assert m.mask_text("身份证 110101199001011234 已核验") == "身份证 *** 已核验"
+    assert m.mask_text("证件号11010119900101123X") == "证件号***"
+
+
+def test_long_digit_runs_and_order_numbers_not_treated_as_phone():
+    from vangogh.common.masking import Masker
+
+    m = Masker()
+    # 订单号整体按订单规则遮，不会被手机号规则切成半截
+    assert m.mask_text("订单 ORD13800001234") == "订单 ***"
+    # 更长的纯数字串（如 20 位流水号）里的 11 位片段不是手机号
+    assert m.mask_text("流水 12345678901234567890") == "流水 12345678901234567890"
+
+
+def test_plain_phone_still_masked():
+    from vangogh.common.masking import Masker
+
+    m = Masker()
+    assert m.mask_text("联系 13800001234。") == "联系 ***。"
+    assert m.mask_text("tel:13800001234,") == "tel:***,"
+
+
+def test_phone_with_country_code_masked():
+    from vangogh.common.masking import Masker
+
+    m = Masker()
+    assert m.mask_text("联系 +8613800001234。") == "联系 ***。"
+    assert m.mask_text("tel:8613800001234,") == "tel:***,"
+    assert m.mask_text("+86 13800001234") == "***"

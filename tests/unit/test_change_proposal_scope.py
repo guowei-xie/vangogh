@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 
 from vangogh.admin.services import change_proposal_svc, feedback_material_svc
-from vangogh.common.errors import VangoghError, ScopeDenied
+from vangogh.common.errors import ScopeDenied, VangoghError
 from vangogh.common.models import (
     ChangeProposal,
     ChangeProposalRevision,
@@ -269,4 +269,78 @@ async def test_propose_from_material_foreign_target_denied():
             created_by="agent",
             scope_role_pack_id=1,
         )
+    assert not session.committed
+
+
+# ---------------- 读收敛：列表 / 详情只给与本角色有关的提案 ----------------
+async def test_get_proposal_foreign_is_404_for_scoped():
+    session = FakeSession(
+        results=[FakeResult([_proposal(status="proposed")]), *_impact([(2, "b")])]
+    )
+    with pytest.raises(VangoghError) as ei:
+        await change_proposal_svc.get_proposal(
+            session, 1, scope_role_pack_id=1, viewer="ops"
+        )
+    assert ei.value.code == "CP_NOT_FOUND"
+
+
+async def test_list_proposals_filters_foreign_for_scoped():
+    own = ChangeProposal(
+        id=1, target_kind="metric", target_code="mq_own", kind="update", status="proposed"
+    )
+    foreign = ChangeProposal(
+        id=2, target_kind="metric", target_code="mq_x", kind="update", status="proposed"
+    )
+    own_pairs = [(_version(1, ["mq_own"]), _rp(1, "a"))]
+    session = FakeSession(
+        results=[
+            FakeResult([own, foreign]),
+            FakeResult(own_pairs), FakeResult([]),  # mq_own 的影响域
+            *_impact([(2, "b")]),  # mq_x 的影响域
+        ]
+    )
+    # _version 的 manifest 只含传入的 codes，own_pairs 需要覆盖 mq_own
+    own_pairs[0][0].manifest_json = {"metric_codes": ["mq_own"]}
+    rows = await change_proposal_svc.list_proposals(
+        session, scope_role_pack_id=1, viewer="ops"
+    )
+    assert [r["id"] for r in rows] == [1]
+
+
+async def test_list_proposals_unscoped_runs_no_scope_query():
+    session = FakeSession(results=[FakeResult([])])
+    assert await change_proposal_svc.list_proposals(session) == []
+    assert len(session.statements) == 1
+
+
+# ---------------- 角色包版本提案：apply 不得扩大表范围 ----------------
+def _rpv_payload(tables: list[str]) -> dict:
+    return {
+        "version": "2026.12.16.1",
+        "system_prompt_code": "a__system_prompt",
+        "table_acl": [{"table_name": t} for t in tables],
+    }
+
+
+async def test_apply_role_pack_version_expanding_acl_denied():
+    proposal = ChangeProposal(
+        id=1, target_kind="role_pack_version", target_code="a", kind="new", status="proposed"
+    )
+    revision = ChangeProposalRevision(
+        id=2, proposal_id=1, source="agent", payload=_rpv_payload(["t1", "t_new"])
+    )
+    session = FakeSession(
+        results=[
+            FakeResult([proposal]),
+            FakeResult([revision]),
+            FakeResult([_rp(1, "a")]),  # 影响域 = 角色包自身
+            FakeResult([{"table_acl": [{"table_name": "t1"}]}]),  # 已发布版本基线
+        ]
+    )
+    with pytest.raises(ScopeDenied) as ei:
+        await change_proposal_svc.apply_proposal(
+            session, 1, 2, "ops", scope_role_pack_id=1
+        )
+    assert ei.value.details["reason"] == "acl_expand"
+    assert ei.value.details["added_tables"] == ["t_new"]
     assert not session.committed

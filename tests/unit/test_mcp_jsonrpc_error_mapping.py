@@ -64,6 +64,7 @@ async def _call_with_handler(monkeypatch: pytest.MonkeyPatch, handler) -> dict[s
         params={"name": tool_name, "arguments": {}},
         ctx=_make_ctx(),
         session=None,
+        modern=False,
     )
     body = json.loads(resp.body)
     return body["result"]

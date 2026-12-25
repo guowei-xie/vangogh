@@ -8,6 +8,7 @@ import json
 import httpx
 import pytest
 
+from tests.httpx_stub import install_httpx_transport
 from vangogh.common.config import AppConfig, DataSourceCfg
 from vangogh.common.errors import (
     BackendSqlError,
@@ -17,9 +18,9 @@ from vangogh.common.errors import (
     QueryTimeout,
     RateLimited,
     RemoteQueryRejected,
+    ResultTooLarge,
 )
 from vangogh.gateway import remote_source
-from tests.httpx_stub import install_httpx_transport
 
 
 def _cfg(**overrides) -> AppConfig:
@@ -238,8 +239,9 @@ async def test_content_length_over_limit(monkeypatch):
         )
 
     _install(monkeypatch, handler, cfg)
-    with pytest.raises(DataSourceUnavailable, match="上限"):
+    with pytest.raises(ResultTooLarge) as exc:
         await remote_source.execute_remote_select("example", "SELECT 1")
+    assert "上限" in exc.value.message and exc.value.to_dict()["fix_by"] == "model"
 
 
 async def test_streamed_body_over_limit(monkeypatch):
@@ -255,5 +257,6 @@ async def test_streamed_body_over_limit(monkeypatch):
         return httpx.Response(200, stream=_Stream())
 
     _install(monkeypatch, handler, cfg)
-    with pytest.raises(DataSourceUnavailable, match="上限"):
+    with pytest.raises(ResultTooLarge) as exc:
         await remote_source.execute_remote_select("example", "SELECT 1")
+    assert "上限" in exc.value.message and exc.value.to_dict()["fix_by"] == "model"

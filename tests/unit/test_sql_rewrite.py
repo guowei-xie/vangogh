@@ -9,17 +9,26 @@
 """
 from __future__ import annotations
 
+from functools import partial
+
 import duckdb
 import pytest
 
+from vangogh.common import sql_guard as _sg
 from vangogh.common.errors import (
     BackendColumnMissing,
     ForbiddenColumn,
     ForbiddenTable,
     SqlParseFailed,
 )
-from vangogh.common.sql_guard import RoleACL, extract_table_names, validate_sql
+from vangogh.common.sql_guard import RoleACL
 from vangogh.gateway.query_service import _reclassify_denied_column
+
+# 本文件覆盖 DuckDB 方言路径（远程 DuckDB 源）；本地业务库的 MySQL 方言见
+# test_sql_guard_mysql.py。
+validate_sql = partial(_sg.validate_sql, dialect="duckdb")
+extract_table_names = partial(_sg.extract_table_names, dialect="duckdb")
+
 
 # 与 tables_meta.columns_json 同构：表名 → 真实列名集合
 COLUMNS = {

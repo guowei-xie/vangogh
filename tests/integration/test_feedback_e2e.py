@@ -30,7 +30,7 @@ from vangogh.gateway.server import app
 
 @pytest.fixture(autouse=True)
 def bypass_rate_limit():
-    with patch("vangogh.gateway.server.check_rate"):
+    with patch("vangogh.gateway.tool_audit.check_rate"):
         yield
 
 
@@ -84,11 +84,11 @@ def _role_pack_obj() -> MagicMock:
     return rp
 
 
-def _existing_feedback(batch_id: str) -> MagicMock:
+def _existing_feedback(batch_id: str, candidates: list | None = None) -> MagicMock:
     f = MagicMock()
     f.id = 99
     f.batch_id = batch_id
-    f.candidates_json = []
+    f.candidates_json = candidates if candidates is not None else []
     return f
 
 
@@ -320,7 +320,7 @@ class TestHappyPath:
                                 "id": "C1",
                                 "category": "infra_bug",
                                 "target_kind": "infra_bug",
-                                "summary": "L1 经营宽表 run_query 持续 500（INTERNAL_ERROR）",
+                                "summary": "电商经营宽表 run_query 持续 500（INTERNAL_ERROR）",
                                 "change_type": "add",
                                 "diff_or_new": (
                                     "1. 角色 ecom_ops_analyst\n"
@@ -354,7 +354,8 @@ class TestHappyPath:
 class TestIdempotency:
     def test_duplicate_batch_id_deduped(self):
         bid = "batch-dup-001"
-        _inject(_make_session(existing_feedback=_existing_feedback(bid)))
+        session = _make_session(existing_feedback=_existing_feedback(bid, _candidates(1)))
+        _inject(session)
         try:
             with TestClient(app) as c:
                 r = c.post(
@@ -371,6 +372,46 @@ class TestIdempotency:
         assert body["accepted"] == 0
         assert body["deduped"] == 1
         assert body["feedback_id"] == 99  # 原始行的 id
+        # 判重限定在本 token：别人的同号批次不算重复
+        dedupe_stmt = session.execute.call_args_list[3].args[0]
+        sql = str(dedupe_stmt.compile(compile_kwargs={"literal_binds": True}))
+        assert "token_hash" in sql and hash_token(_RAW_TOKEN) in sql
+
+    def test_same_batch_id_different_content_is_conflict(self):
+        bid = "batch-dup-002"
+        _inject(_make_session(existing_feedback=_existing_feedback(bid, _candidates(2))))
+        try:
+            with TestClient(app) as c:
+                r = c.post(
+                    "/mcp/v1/submit_feedback",
+                    json=_payload(role_code=_ROLE_CODE, batch_id=bid,
+                                  candidates=_candidates(1)),
+                    headers=_AUTH,
+                )
+        finally:
+            _eject()
+
+        assert r.status_code == 409
+        err = r.json()["error"]
+        assert err["code"] == "FEEDBACK_BATCH_CONFLICT" and err["fix_by"] == "model"
+        assert "换一个批次号" in err["message"]
+
+    def test_overlong_batch_id_is_readable_bad_request(self):
+        _inject(_make_session())
+        try:
+            with TestClient(app) as c:
+                r = c.post(
+                    "/mcp/v1/submit_feedback",
+                    json=_payload(role_code=_ROLE_CODE, batch_id="x" * 65,
+                                  candidates=_candidates(1)),
+                    headers=_AUTH,
+                )
+        finally:
+            _eject()
+
+        assert r.status_code == 400
+        err = r.json()["error"]
+        assert err["code"] == "BAD_REQUEST" and "batch_id" in err["message"]
 
 
 # ---------------------------------------------------------------------------

@@ -1,8 +1,0 @@
-{"type": "user", "message": {"role": "user", "content": "查5月复购率"}}
-{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "mcp__plugin_vangogh_vangogh__get_role_pack", "id": "tu_redacted"}]}}
-{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "mcp__plugin_vangogh_vangogh__run_query", "id": "tu_redacted"}]}}
-{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "mcp__plugin_vangogh_vangogh__run_query", "id": "tu_redacted"}]}}
-{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "mcp__plugin_vangogh_vangogh__run_query", "id": "tu_redacted"}]}}
-{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "mcp__plugin_vangogh_vangogh__run_query", "id": "tu_redacted"}]}}
-{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "mcp__plugin_vangogh_vangogh__run_query", "id": "tu_redacted"}]}}
-{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "<redacted>"}]}}

@@ -7,56 +7,50 @@ role_pack_id / data_app_id 各归各位），返回结构与 LIMIT 透明度字�
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 
-import duckdb
 import pytest
 
-from vangogh.common.errors import ForbiddenColumn, ForbiddenTable
+from tests.unit import sqlite_business_db
+from tests.unit.fake_db import FakeResult, FakeSession
+from vangogh.common.config import get_config
+from vangogh.common.errors import (
+    FIX_BY,
+    BackendColumnMissing,
+    ColumnNotFound,
+    ForbiddenColumn,
+    ForbiddenTable,
+)
 from vangogh.common.models import AuditLog, TablesMeta
 from vangogh.common.sql_guard import RoleACL
 from vangogh.gateway.query_service import (
     QueryActor,
     _build_render_policy,
+    _reclassify_unknown_column,
     render_template,
     run_guarded_select,
 )
-from tests.unit.fake_db import FakeResult, FakeSession
 
 
 def _tables_meta_row(name: str, columns: list[str]) -> TablesMeta:
     """用真模型当替身：字段改名时测试会立刻爆，手搓 stub 只会静默通过。"""
     return TablesMeta(
         name=name,
-        schema_name="main",
+        schema_name="biz",
         sensitivity="internal",
         columns_json=[{"name": c} for c in columns],
     )
 
 
 @pytest.fixture
-def tmp_business_duckdb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    db_path = tmp_path / "biz.duckdb"
-    con = duckdb.connect(str(db_path))
-    con.execute("CREATE TABLE main.t_sales(id INT, amount INT)")
-    con.execute("INSERT INTO main.t_sales VALUES (1,100),(2,200)")
-    con.close()
-
-    from vangogh.common.config import BusinessDuckdbCfg, get_config
-
-    cfg = get_config()
-    monkeypatch.setattr(
-        cfg,
-        "business_duckdb",
-        BusinessDuckdbCfg(
-            database=str(db_path),
-            allowed_schemas=["main"],
-            query_timeout_ms=5000,
-            row_limit=100,
-            default_limit=50,
-        ),
+def business_db_stub(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本地业务库替身（SQLite 执行 MySQL 方言 SQL）。"""
+    sqlite_business_db.install(
+        monkeypatch,
+        [
+            "CREATE TABLE t_sales(id INT, amount INT)",
+            "INSERT INTO t_sales VALUES (1,100),(2,200)",
+        ],
     )
-    return db_path
 
 
 _ACL = RoleACL(role_code="app:bi", allowed_tables={"t_sales": ["*"]}, row_filters={})
@@ -66,7 +60,27 @@ def _audit_rows(session: FakeSession) -> list[AuditLog]:
     return [r for r in session.added if isinstance(r, AuditLog)]
 
 
-def test_external_actor_audit_fields(tmp_business_duckdb: Path):
+@pytest.fixture
+def log_sql(monkeypatch: pytest.MonkeyPatch) -> None:
+    """打开 SQL 原文审计（默认关闭）。"""
+    monkeypatch.setattr(get_config().audit, "log_sql", True)
+
+
+def test_sql_text_not_audited_by_default(business_db_stub: None):
+    """默认只存 payload_hash 摘要，成功与失败都不落 SQL 原文。"""
+    session = FakeSession([FakeResult()])
+    actor = QueryActor(role_code="ecom-ops")
+    asyncio.run(run_guarded_select(session, actor, _ACL, "SELECT id FROM t_sales", "run_query"))  # type: ignore[arg-type]
+    with pytest.raises(ForbiddenTable):
+        asyncio.run(run_guarded_select(session, actor, _ACL, "SELECT * FROM t_secret", "run_query"))  # type: ignore[arg-type]
+    rows = _audit_rows(session)
+    assert len(rows) == 2
+    for audit in rows:
+        assert audit.payload_hash
+        assert "sql" not in (audit.details or {})
+
+
+def test_external_actor_audit_fields(business_db_stub: None, log_sql: None):
     session = FakeSession([FakeResult()])  # TablesMeta 查询返回空（无脱敏）
     actor = QueryActor(token_hash="kh" * 32, data_app_id=7, role_code="app:bi")
     out = asyncio.run(
@@ -87,10 +101,14 @@ def test_external_actor_audit_fields(tmp_business_duckdb: Path):
     assert audit.role_pack_id is None
     assert audit.tool == "api.query"
     assert audit.ok == 1
-    assert audit.details == {"app_code": "bi"}
+    assert audit.details["app_code"] == "bi"
+    # 记的是守卫改写后实际执行的 SQL（已注入 LIMIT）
+    assert "t_sales" in audit.details["sql"]
+    assert "LIMIT" in audit.details["sql"].upper()
+    assert "sql_truncated" not in audit.details
 
 
-def test_mcp_actor_audit_fields(tmp_business_duckdb: Path):
+def test_mcp_actor_audit_fields(business_db_stub: None):
     session = FakeSession([FakeResult()])
     actor = QueryActor(token_hash="th" * 32, role_pack_id=5, role_code="ecom-ops")
     asyncio.run(
@@ -108,7 +126,7 @@ def test_mcp_actor_audit_fields(tmp_business_duckdb: Path):
     assert audit.token_hash == "th" * 32
 
 
-def test_forbidden_table_writes_failure_audit(tmp_business_duckdb: Path):
+def test_forbidden_table_writes_failure_audit(business_db_stub: None, log_sql: None):
     session = FakeSession()
     actor = QueryActor(data_app_id=7, role_code="app:bi")
     with pytest.raises(ForbiddenTable):
@@ -126,7 +144,20 @@ def test_forbidden_table_writes_failure_audit(tmp_business_duckdb: Path):
     assert audit.ok == 0
     assert audit.err_code == "FORBIDDEN_TABLE"
     assert audit.data_app_id == 7
-    assert audit.details == {"actor": "ops"}
+    assert audit.details == {"actor": "ops", "sql": "SELECT * FROM t_secret"}
+
+
+def test_with_sql_truncates_long_sql(log_sql: None):
+    from vangogh.gateway.audit import AUDIT_SQL_MAX_CHARS, with_sql
+
+    long_sql = "SELECT 1 FROM t WHERE id IN (" + ",".join(["1"] * 5000) + ")"
+    out = with_sql({"a": 1}, long_sql)
+    assert out is not None
+    assert len(out["sql"]) == AUDIT_SQL_MAX_CHARS
+    assert out["sql_truncated"] is True
+    assert out["a"] == 1
+    assert with_sql(None, None) is None
+    assert with_sql({"a": 1}, "") == {"a": 1}
 
 
 async def test_render_template_escapes_literals():
@@ -160,7 +191,7 @@ async def test_render_template_legacy_no_prefix_collision():
     assert "a::VARCHAR" in sql
 
 
-async def test_render_template_jinja_smoke(tmp_business_duckdb: Path) -> None:
+async def test_render_template_jinja_smoke(business_db_stub: None) -> None:
     """Jinja 模式：数组展开 + 标识符白名单 + 值位置转义一次跑通。"""
     session = FakeSession(
         [
@@ -209,7 +240,7 @@ async def test_build_render_policy_from_tables_meta() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 受限表重写在网关链路里真的生效（PRD §7.2.4）
+# 受限表重写在网关链路里真的生效
 # ---------------------------------------------------------------------------
 #
 # 这里守的不是重写算法本身（那在 test_sql_rewrite.py），而是**网关有没有把列清单
@@ -224,7 +255,7 @@ _DENY_ACL = RoleACL(
 )
 
 
-def test_denied_column_blocked_through_gateway(tmp_business_duckdb: Path):
+def test_denied_column_blocked_through_gateway(business_db_stub: None):
     """经完整网关链路查禁列：拿到的必须是权限错误，不是"列不存在"。"""
     session = FakeSession([FakeResult([_tables_meta_row("t_sales", ["id", "amount"])])])
     actor = QueryActor(token_hash="th" * 32, role_pack_id=5, role_code="ecom-ur-analyst")
@@ -244,7 +275,7 @@ def test_denied_column_blocked_through_gateway(tmp_business_duckdb: Path):
     assert audit.err_code == "FORBIDDEN_COLUMN"
 
 
-def test_allowed_column_still_flows_through_gateway(tmp_business_duckdb: Path):
+def test_allowed_column_still_flows_through_gateway(business_db_stub: None):
     session = FakeSession([FakeResult([_tables_meta_row("t_sales", ["id", "amount"])])])
     actor = QueryActor(token_hash="th" * 32, role_pack_id=5, role_code="ecom-ur-analyst")
     out = asyncio.run(
@@ -260,7 +291,7 @@ def test_allowed_column_still_flows_through_gateway(tmp_business_duckdb: Path):
     assert out["row_count"] == 2
 
 
-def test_select_star_through_gateway_drops_denied_column(tmp_business_duckdb: Path):
+def test_select_star_through_gateway_drops_denied_column(business_db_stub: None):
     """SELECT * 经网关拿到的是裁过的列集，与 describe_table 展示的一致。"""
     session = FakeSession([FakeResult([_tables_meta_row("t_sales", ["id", "amount"])])])
     actor = QueryActor(token_hash="th" * 32, role_pack_id=5, role_code="ecom-ur-analyst")
@@ -274,3 +305,48 @@ def test_select_star_through_gateway_drops_denied_column(tmp_business_duckdb: Pa
         )
     )
     assert out["columns"] == ["id"]
+
+
+# --------------------------------------------------------------------------
+# 列名写错 ≠ 平台故障
+# --------------------------------------------------------------------------
+
+
+def test_typo_column_is_reported_as_model_error_through_gateway(business_db_stub: None):
+    """查一个平台没登记过的列：要引导模型改 SQL，而不是「作为平台故障上报」。"""
+    session = FakeSession([FakeResult([_tables_meta_row("t_sales", ["id", "amount"])])])
+    actor = QueryActor(token_hash="th" * 32, role_pack_id=5, role_code="ecom-eda-bot")
+    with pytest.raises(ColumnNotFound) as exc:
+        asyncio.run(run_guarded_select(
+            session, actor, _ACL, "SELECT no_such_col FROM t_sales", "run_query"))  # type: ignore[arg-type]
+    err = exc.value
+    assert err.code == "COLUMN_NOT_FOUND" and FIX_BY[err.code] == "model"
+    assert err.details["column"] == "no_such_col" and err.details["tables"] == ["t_sales"]
+    assert "describe_table" in err.details["hint"]
+    (audit,) = _audit_rows(session)
+    assert audit.ok == 0 and audit.err_code == "COLUMN_NOT_FOUND"
+
+
+def test_registered_but_missing_column_stays_platform_fault():
+    """登记过、数据源里却没有：这才是结构漂移，保持平台故障的口径。"""
+    meta = {"t_sales": _tables_meta_row("t_sales", ["id", "Amount", "dropped_col"])}
+    err = BackendColumnMissing("dropped_col")
+    assert _reclassify_unknown_column(err, meta, ["t_sales"]) is err
+    # 列名大小写不敏感（MySQL）
+    err = BackendColumnMissing("amount")
+    assert _reclassify_unknown_column(err, meta, ["t_sales"]) is err
+
+
+def test_unknown_column_needs_complete_metadata_to_blame_the_model():
+    meta = {"t_sales": _tables_meta_row("t_sales", ["id"]), "t_empty": _tables_meta_row("t_empty", [])}
+    err = BackendColumnMissing("x")
+    # 有表没登记字段清单、或元数据缺行：判不了，保持原样
+    assert _reclassify_unknown_column(err, meta, ["t_sales", "t_empty"]) is err
+    assert _reclassify_unknown_column(err, meta, ["t_sales", "t_other"]) is err
+    assert _reclassify_unknown_column(err, {}, []) is err
+    # join 的两张表都登记了、都没有这个列
+    meta["t_empty"] = _tables_meta_row("t_empty", ["k"])
+    out = _reclassify_unknown_column(err, meta, ["t_sales", "t_empty", "t_sales"])
+    assert out.code == "COLUMN_NOT_FOUND" and out.details["tables"] == ["t_sales", "t_empty"]
+    other = ForbiddenTable("secret", "r")
+    assert _reclassify_unknown_column(other, meta, ["t_sales"]) is other
