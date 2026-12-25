@@ -88,8 +88,10 @@ class TableAclEntry(BaseModel):
   提案 diff 里看到它变成 `[]`，就说明这条 ACL 实际没限制任何列。
 
 禁列由网关的**受限表重写**强制执行：查询里对该表的每个引用都会被替换成
-`(SELECT * EXCLUDE (禁列) FROM t WHERE 行过滤) AS 原别名`，禁列在那个作用域里根本不存在，
-JOIN / 子查询 / UNION 一律取不到。
+`(SELECT <除禁列外的全部列> FROM t WHERE 行过滤) AS 原别名`，禁列在那个作用域里根本不存在，
+JOIN / 子查询 / UNION 一律取不到。本地业务库（MySQL）的列清单取自 `tables_meta.columns_json`——
+**配了禁列的表必须先登记列结构**，否则该表查询会被拒绝（fail-closed）；DuckDB 方言的远程源用
+`SELECT * EXCLUDE (禁列)`。
 
 **重点**：版本 manifest 里绑定 table 的字段名是 `table_acl`，**不是** 简单的 `table_codes` /
 `table_names`。注意两个"空数组"含义完全不同：`allowed_columns: []` = 该表**全列可查**；
@@ -149,7 +151,7 @@ FeedbackMaterial
   archived_by, archived_reason, archived_at
 ```
 
-每条 `candidates_json` 元素的格式（PRD §5.6.4）：
+每条 `candidates_json` 元素的格式：
 
 ```yaml
 id: C1                          # 本 batch 内唯一

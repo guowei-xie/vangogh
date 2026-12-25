@@ -46,7 +46,7 @@
    python -m scripts.vangogh_admin propose list --target-kind system_agent --status proposed  # 在审的全局 agent 提案
    ```
 
-4. **业务库探查**（DuckDB 只读，不进 tables_meta）：
+4. **业务库探查**（只读，方言随 `[business_db] engine`，不进 tables_meta）：
    ```bash
    python -m scripts.vangogh_admin inventory list-tables                        # 全库表名，受 allowed_schemas 限制
    python -m scripts.vangogh_admin inventory list-tables --schema main --names-only
@@ -54,7 +54,7 @@
    python -m scripts.vangogh_admin inventory query --sql "SELECT count(*) FROM xx"          # 只读 ad-hoc（需 duckdb.query 权限）
    python -m scripts.vangogh_admin inventory query --sql @verify.sql --limit 50 --csv
    ```
-   `inventory query` 服务端强制 `read_only` 连接 + 每次落审计；写入 / DDL 会被 DuckDB 拒成 `BACKEND_SQL_ERROR`。仅用于提案验证、小样探查，**不要拿它做生产取数**（生产取数仍走 `sql_template` + 客户端 gateway）。
+   `inventory query` 服务端用只读账号 + 只读会话 + 每次落审计；写入 / DDL 会被拒成 `BACKEND_SQL_ERROR`。仅用于提案验证、小样探查，**不要拿它做生产取数**（生产取数仍走 `sql_template` + 客户端 gateway）。
 
 3. 给用户的输出**永远带结构**：
    - 表格列出 `code / name / enabled / stale_ref_count`，按 `stale_ref_count` 降序

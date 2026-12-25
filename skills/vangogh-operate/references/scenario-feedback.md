@@ -18,7 +18,11 @@
 1. 拉取待消费素材：
    ```bash
    python -m scripts.vangogh_admin material list --status available --limit 20
+   python -m scripts.vangogh_admin material list --status available --revised   # 只看经审批人修正 / 补充说明的
    ```
+   列表每条带 `reviewer_revised_count`（审批人改过正文的候选数）与 `has_reviewer_note`（是否有审批说明）。
+   **这两项非 0 / true 的素材优先处理**——审批人已经替你判断过「哪里不全、哪里不对」。
+   输出里没有这两个字段，说明后台还没升级到支持审批修正的版本，按原流程处理即可。
    若第一次在某个本地环境消费素材，先检查运行中后台是否已暴露素材提案路由：
    ```bash
    python -m scripts.vangogh_admin material doctor
@@ -37,7 +41,21 @@
    > ⚠️ 素材里的 `role_pack_id` 是**反馈来源角色**，不是"目标角色"。素材作者通常只代表自己那个角色的视角，但 `target_code` 一旦命中共享资产（`metric / method / sql_template / table_doc / workflow`，或非 `<role_code>__system_prompt` 的 system_prompt），就要按 `scenario-extraction.md` Step 2.5 的"跨角色影响评估"流程走：先 `inventory detail` 看 references，对每个受影响 role_pack 跑一次 `inventory role-pack`，生成影响表 + 三选一决策（统一升级 / 角色私有化 / 协同提案）。提案建好后 `propose get <id>` 响应的 `affected_role_packs` 就是服务端口径的影响域，可直接抄进影响表。绑定角色运营（`whoami` 有 `bound_role_pack`）创建的跨角色 update 提案，最终 apply 会被 `403 SCOPE_DENIED` 拦——影响表里注明"需移交全量视角运营 apply"。
 
    "角色私有化"在素材场景里尤其常见——反馈方说"指标口径不对"往往只在他那个角色下不对；这种情况下应该是 `<role_pack_id 对应的 role_code>__system_prompt` 的 update（覆盖默认口径），而不是改全局 metric。
+   读 `material get` 时**逐条**检查候选是否带审批人修正字段：
+
+   | 字段 | 含义 |
+   |---|---|
+   | `reviewer_edited: true` | 审批人改过正文；`summary` / `diff_or_new` 已是修订版 |
+   | `original` | 被改字段的提交人原稿（只含改过的字段） |
+   | `reviewer_note` | 审批人的补充说明 / 纠错意见 |
+   | `reviewed_by` | 修正人 |
+
 3. 综合素材 candidates、现有资产和活跃提案，生成符合 `data-model.md` schema 的完整 payload。影响评估结论一并写进 `rationale`，让 reviewer 看得到决策依据。
+   **审批人修正优先**（候选带 `reviewer_edited` 或 `reviewer_note` 时必须遵守）：
+   - 以修订后的 `summary` / `diff_or_new` 和 `reviewer_note` 为准；`original` 只作背景，不得用原稿推翻修正；
+   - `reviewer_note` 与正文冲突时以说明为准（说明是审批人最后的判断）；
+   - `asset_payload` 是提交人原稿生成的、审批时不可编辑——与修正冲突时按修正内容重组 payload，不要照搬；
+   - `rationale` 必须写明「依据审批人修正：<说明 / 改动摘要>」，让提案 reviewer 看得到修正链路。
 4. 单条或两条素材可直接创建提案；批量 ≥ 3 条时先列候选让运营勾选：
    ```bash
    python -m scripts.vangogh_admin material propose <material_id> \
@@ -56,9 +74,12 @@
 1. 先扫素材池，必要时再读反馈池：
    ```bash
    python -m scripts.vangogh_admin material list --limit 50
+   python -m scripts.vangogh_admin material list --revised --limit 50   # 经审批人修正的素材，优先看
    python -m scripts.vangogh_admin feedback list --status accepted,new
    ```
 2. 按 `target_kinds` / candidate `category` 聚类、按 `target_code` 或 `target_file` 去重，找到反复出现的诉求。
+   审批人修正（`reviewer_edited` / `reviewer_note`）是**强信号**：同一诉求的权重高于未经修正的原稿；
+   原稿与修订冲突时按修订聚类。
 3. 对照 inventory，识别：
    - **缺**：多次提到但平台没有的资产
    - **错**：现有资产口径与素材不一致
@@ -81,7 +102,7 @@
 ## 素材池优化提案（基于 {n} 条素材）
 
 ### 素材分布
-- 待消费素材: 18 条；已消费可复用素材: 6 条
+- 待消费素材: 18 条（其中经审批人修正 / 补充说明 5 条）；已消费可复用素材: 6 条
 - 涉及角色包: ops_analyst (12 条), growth_analyst (8 条)
 - 集中诉求 top3:
   1. mq_revenue 口径需区分含税/不含税（出现 5 次）
@@ -108,4 +129,5 @@
 - `accept_feedback` 现在只把反馈沉淀为素材，不会自动生成 proposal。要生成提案必须走 `material propose`。
 - `material propose` 返回 405 时，先跑 `material doctor` 看运行中 OpenAPI。若源码已有路由但 OpenAPI 缺失，这是服务未重启或未升级，不是 payload 问题；不要通过直建 proposal 绕过素材消费链路。
 - 已消费素材仍会被默认拉取，可复用；已归档素材默认排除且不能创建提案。
+- 素材候选带 `original` 时，`summary` / `diff_or_new` 已是审批人修订版——别把 `original` 当正文用，也别因为与原反馈对不上就判为脏数据。
 - 素材里的 `diff_or_new` 可能是自然语言不是结构化字段。这时 payload 要由 skill 重新组织成 schema，`rationale` 里引用素材原文。

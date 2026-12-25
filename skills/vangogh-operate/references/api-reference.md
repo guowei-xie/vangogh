@@ -19,9 +19,9 @@
 | `GET /system-prompts` / `GET /system-prompts/{id}` | 系统提示词 | 与角色包 1:1 |
 | `GET /workflows` / `GET /workflows/{id}` | 工作流 | — |
 | `GET /tables` / `GET /tables/{name}` | 表元数据（已注册到 `vangogh_tables` 的部分） | name 不是 id；未注册的表返 404 |
-| `GET /_introspect/duckdb/tables` | **业务库全表名只读列表**（不落库，受 `business_duckdb.allowed_schemas` 限制） | 返 `[{name, schema}]`，按 `(schema, name)` 升序；批量起 `table_doc` 提案前先看面 |
-| `GET /_introspect/duckdb/tables/{name}` | **业务库 schema 只读探查**（不落库） | 返 `{name, schema, columns:[{name, type, nullable, cn_name, semantic, masked}], source:"duckdb"}`；用于 agent 拼 `table_doc` payload 前拉字段元数据（直接粘到 `columns_json`） |
-| `POST /_introspect/duckdb/query` | **业务库受控只读 SQL 探查**（需独立 `duckdb.query` 权限；每次调用落 `vangogh_audit_log`） | 入参 `{sql, limit?}`；返 `{columns, rows, row_count, truncated, limit, elapsed_ms}`；底层强制 `read_only=True`——任何写入 / DDL / ATTACH 会被 DuckDB 直接拒成 `BACKEND_SQL_ERROR`；用途仅限提案验证与小样探查，**不可作为生产取数** |
+| `GET /_introspect/duckdb/tables` | **业务库全表名只读列表**（不落库；路径里的 `duckdb` 是历史名，与当前引擎无关） | 返 `[{name, schema}]`，按表名升序；批量起 `table_doc` 提案前先看面 |
+| `GET /_introspect/duckdb/tables/{name}` | **业务库 schema 只读探查**（不落库） | 返 `{name, schema, columns:[{name, type, nullable, cn_name, semantic, masked}], source:"local"}`（`cn_name` 预填列注释）；用于 agent 拼 `table_doc` payload 前拉字段元数据（直接粘到 `columns_json`） |
+| `POST /_introspect/duckdb/query` | **业务库受控只读 SQL 探查**（需独立 `duckdb.query` 权限；每次调用落 `vangogh_audit_log`） | 入参 `{sql, limit?}`；返 `{columns, rows, row_count, truncated, limit, elapsed_ms}`；SQL 为 **MySQL 方言**；只读账号 + 只读会话——任何写入 / DDL 会被直接拒成 `BACKEND_SQL_ERROR`；用途仅限提案验证与小样探查，**不可作为生产取数** |
 | `GET /role-packs` | 角色包列表 | 含 current_version |
 | `GET /role-packs/{code}` | 角色包详情 + 全部版本 | 含每个版本的 pinned_count |
 | `GET /role-packs/{code}/versions/{version}/manifest` | 某版本 manifest 快照 | 用于看引用了哪些资产 |
@@ -156,7 +156,8 @@ POST /admin/api/v1/feedback-materials/{id}/restore
 | `FM_NOT_FOUND` | 404 | 素材不存在 | 先 `material list` 确认 id |
 | `FM_ARCHIVED` | 409 | 已归档素材不可创建提案 | 让运营确认是否 restore 后再消费 |
 | `SYSTEM_AGENT_EXISTS` | 409 | system_agent 同 (name, version) 已存在 | 在提案 revision 里换一个 version 字符串重试 |
-| `SCOPE_DENIED` | 403 | 目标影响域超出绑定角色包（绑定运营的角色域收敛） | details 含 `reason`（`participate`=目标与本角色无关 / `land`=apply、直写会波及其他角色 / `global_asset`=system_agent 或全局提示词）与 `affected_role_packs` 列表。**不要重试或换令牌绕过**：`participate` → 与用户确认目标归属是否搞错；`land` → 提案保留，告知用户移交全量视角运营 apply；`global_asset` → 整理诉求移交全量运营 |
+| `SCOPE_DENIED` | 403 | 目标影响域超出绑定角色包（绑定运营的角色域收敛） | details 含 `reason`（`participate`=目标与本角色无关 / `land`=apply、直写会波及其他角色 / `global_asset`=system_agent 或全局提示词 / `not_owner`=无归属提案不是你创建、也不来自本角色素材 / `role_pack_action`=角色包上未下放的动作 / `acl_expand`=新版本表范围超出当前已发布版本，details 另含 `added_tables`、`opened_columns`、`changed_row_filters`）、`hint`（处置说明）与 `affected_role_packs` 列表。**不要重试或换令牌绕过**：`participate` → 与用户确认目标归属是否搞错；`land` / `not_owner` → 提案保留，告知用户移交全量视角运营 apply；`global_asset` / `role_pack_action` → 整理诉求移交全量运营；`acl_expand` → 能不扩就按现有 `table_acl` 重提修订，确需扩大则移交全量运营 apply 并发布 |
+| `ROLE_PACK_NOT_FOUND` / `CP_NOT_FOUND` | 404 | 对象不存在；绑定角色运营查别的角色包、与本角色无关的提案也返回 404 | 绑定运营遇到时先核对 code / id 是否属于本角色，不要当成平台故障 |
 | `403` / `401` | — | 令牌无效 / 过期 / 权限不足 | 检查 config.yaml 的 `admin.token`（或 `~/.vangogh/admin-token`）；令牌过期或被吊销时到后台重新签发，不要拿失效令牌反复重试 |
 
 ## 五、500 排查经验

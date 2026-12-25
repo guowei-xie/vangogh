@@ -272,6 +272,20 @@ def _summarize_role_packs(rps: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 
+def _is_bound_operator(get) -> bool:
+    """当前令牌是否为绑定角色运营（只看得到本角色的角色包与提案，全局资产不可见）。
+
+    get 是只读 GET 适配器（见 _make_request_get）。身份查不出来时按全量视角处理——
+    真是绑定运营的话，后续请求自会被服务端拦下，这里不替它做判断。"""
+    try:
+        session = get("/session")
+    except (RequestFailedError, KeyError):
+        return False
+    if not isinstance(session, dict):
+        return False
+    return bool(session.get("bound_role_pack")) and not session.get("is_super")
+
+
 def cmd_inventory_overview(args, cfg, client):
     out: dict[str, Any] = {"assets": {}}
     for k, p in LIST_PATH.items():
@@ -288,6 +302,12 @@ def cmd_inventory_overview(args, cfg, client):
     out["feedback_new"] = len(fbs)
     props = _request(client, "GET", "/change-proposals", params={"status": "proposed"})
     out["proposals_proposed"] = len(props)
+    # 全局 Agent 对绑定角色运营关闭（没有 system_agents.read，且提案池里看不到全局资产的提案）：
+    # 这两段直接跳过，否则一个 403 会让整次盘点失败。
+    if _is_bound_operator(_make_request_get(client)):
+        out["system_agents"] = "skipped: 绑定角色运营不可见全局 Agent，相关诉求移交全量视角运营"
+        _print(out)
+        return
     sas = _request(client, "GET", "/system-agents")
     out["system_agents_active"] = [s for s in sas if s.get("status") == "active"]
     out["system_agents_draft"] = [
@@ -381,11 +401,11 @@ def cmd_inventory_introspect(args, cfg, client):
 
 
 def cmd_inventory_list_tables(args, cfg, client):
-    """枚举业务库 allowed_schemas 内的全部表（只读，不查 tables_meta）。
+    """枚举业务库内的全部表（只读，不查 tables_meta）。
 
-    用途：批量起 table_doc 提案前先看面，确认哪些表已落在 ``allowed_schemas`` 里。
+    用途：批量起 table_doc 提案前先看面，确认哪些表已在业务库里。
     与 ``inventory list table_doc`` 的差别——后者只看已沉淀到平台的元数据，本命令看
-    底层 DuckDB 真实存在的表名。
+    底层业务库真实存在的表名。
     """
     rows = _request(client, "GET", "/_introspect/duckdb/tables")
     if args.schema:
@@ -516,12 +536,16 @@ def cmd_inventory_audit_role(args, cfg, client):
         sev = summarize_findings(result["findings"])["by_severity"]
         rows.append({**result["metrics"], **{k: sev.get(k, 0) for k in GOVERNANCE_SEVERITIES}})
     rows.sort(key=lambda r: (-r["error"], -r["warn"], -r["prompt_chars"]))
-    platform = audit_platform_unowned(request_get, checklist, cache, owned, audited)
+    # 平台级发现靠「没有任何角色包引用」判定孤儿；绑定角色运营只看得到本角色包，
+    # 照算会把别的角色在用的资产全报成孤儿，所以直接不出这一段。
+    bound = _is_bound_operator(request_get)
+    platform = [] if bound else audit_platform_unowned(request_get, checklist, cache, owned, audited)
     if args.json:
         _print({
             "rows": rows,
             "skipped": [{"role_code": c, "reason": r} for c, r in skipped],
             "platform": {"summary": summarize_findings(platform), "findings": platform},
+            "platform_skipped": bound,
         })
         return
     print(f"{'role_code':28} {'prompt':>7} {'refs':>5} {'metric':>6} {'method':>6} {'sql':>4} {'wf':>3} {'tables':>6}  E/W/I")
@@ -533,6 +557,9 @@ def cmd_inventory_audit_role(args, cfg, client):
         )
     for code, reason in skipped:
         print(f"{code:28} 跳过：{reason}")
+    if bound:
+        print("\n== 平台级发现已跳过：绑定角色运营只看得到本角色包，无法判定孤儿资产；需要时请全量视角运营执行 ==")
+        return
     print("\n== 平台级（不归属任何角色：孤儿、未绑定资产间的重复等）==")
     _emit_findings(platform)
 
@@ -586,6 +613,9 @@ def cmd_material_list(args, cfg, client):
         params["target_kind"] = args.target_kind
     if args.limit:
         params["limit"] = args.limit
+    if args.revised:
+        # 只看经审批人修正 / 补充说明的素材；老后台不认该参数时会忽略，输出里也不会有 reviewer_revised_count
+        params["reviewer_revised"] = "true"
     _print(_request(client, "GET", "/feedback-materials", params=params))
 
 
@@ -745,36 +775,10 @@ def _fetch_introspect(client, name: str) -> dict[str, Any]:
     if not cols:
         sys.stderr.write(
             f"introspect {name} 返回空 columns；"
-            f"请检查表名是否在 business_duckdb.allowed_schemas 内。\n"
+            f"请检查表名是否存在于业务库（[business_mysql] database）。\n"
         )
         sys.exit(2)
     return resp
-
-
-def _fetch_column_comments(client, name: str) -> dict[str, str]:
-    """从业务库 duckdb_columns().comment 拉每列注解。
-
-    服务端 ``/_introspect/duckdb/tables/<t>`` 只反射 information_schema，丢弃
-    ``COMMENT ON COLUMN``；这里走 ad-hoc 只读 SQL 兜底，返回 ``{column_name: comment}``，
-    只收非空注解，方便调用方 ``setdefault``-style 合并。
-    """
-    body = {
-        "sql": (
-            "SELECT column_name, comment FROM duckdb_columns() "
-            f"WHERE table_name = '{name}' AND comment IS NOT NULL AND comment <> ''"
-        ),
-        "limit": 5000,
-    }
-    try:
-        resp = _request(client, "POST", "/_introspect/duckdb/query", json=body)
-    except RequestFailedError:
-        # ad-hoc query 权限缺失 / 接口未上线时静默回退到无注解，调用方不应中断
-        sys.stderr.write(
-            f"[vangogh_admin] duckdb_columns().comment 探查失败，cn_name 将留空；"
-            f"请确认 token 有 business_db.read.duckdb.query 权限或服务端已更新。\n"
-        )
-        return {}
-    return {row[0]: row[1] for row in (resp.get("rows") or []) if row[1]}
 
 
 def _synthesize_role_pack_version_payload(args, client) -> dict[str, Any]:
@@ -877,12 +881,11 @@ def _synthesize_table_doc_payload(args, client) -> dict[str, Any]:
     if args.auto_fetch_columns:
         resp = _fetch_introspect(client, args.table)
         cols = resp["columns"]
-        # introspect 不带 COMMENT，这里补一次 duckdb_columns().comment 合并到 cn_name
-        if not getattr(args, "skip_comment_fetch", False):
-            comments = _fetch_column_comments(client, args.table)
+        # 服务端 introspect 已用业务库列注释（COLUMN_COMMENT）预填 cn_name；
+        # --skip-comment-fetch 时清空，留给后置人工补
+        if getattr(args, "skip_comment_fetch", False):
             for c in cols:
-                if comments.get(c["name"]) and not c.get("cn_name"):
-                    c["cn_name"] = comments[c["name"]]
+                c["cn_name"] = ""
         payload["columns_json"] = cols
         # kind=new apply 必填 schema_name；introspect 返回的 schema 即对应库名
         payload.setdefault("schema_name", resp.get("schema"))
@@ -1016,13 +1019,13 @@ def build_parser() -> argparse.ArgumentParser:
     s = inv_sub.add_parser("system-agents"); s.add_argument("--name"); s.add_argument("--status", choices=("active", "draft", "archived", "all"), default="active"); s.add_argument("--group", action="store_true", help="按 name 聚合，给出 active+drafts+archived 概览"); s.set_defaults(func=cmd_inventory_system_agents)
     s = inv_sub.add_parser("system-agent"); s.add_argument("id", type=int); s.set_defaults(func=cmd_inventory_system_agent_detail)
     s = inv_sub.add_parser("introspect", help="业务库只读 schema 探查（不写 tables_meta）"); s.add_argument("table"); s.add_argument("--columns-only", action="store_true", help="只输出 columns 数组，省去外层 {name, schema, source}，可直接管道到 table_doc payload"); s.set_defaults(func=cmd_inventory_introspect)
-    s = inv_sub.add_parser("list-tables", help="列出业务库 allowed_schemas 内全部表（只读）")
+    s = inv_sub.add_parser("list-tables", help="列出业务库内全部表（只读）")
     s.add_argument("--schema", help="只看指定 schema")
     s.add_argument("--names-only", action="store_true", help="仅输出表名数组，便于管道")
     s.set_defaults(func=cmd_inventory_list_tables)
-    s = inv_sub.add_parser("query", help="对业务库跑只读 SQL；需 duckdb.query 权限，每次调用都落审计")
+    s = inv_sub.add_parser("query", help="对业务库跑只读 SQL（MySQL 方言）；需 duckdb.query 权限，每次调用都落审计")
     s.add_argument("--sql", required=True, help="SQL 文本或 @file.sql")
-    s.add_argument("--limit", type=int, help="行数上限；不传则用服务端 business_duckdb.row_limit")
+    s.add_argument("--limit", type=int, help="行数上限；不传则用服务端 business_mysql.row_limit")
     s.add_argument("--csv", action="store_true", help="按 CSV 输出 stdout，便于直接贴回")
     s.set_defaults(func=cmd_inventory_query)
 
@@ -1045,7 +1048,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     mt = sub.add_parser("material")
     mt_sub = mt.add_subparsers(dest="cmd", required=True)
-    s = mt_sub.add_parser("list"); s.add_argument("--status", choices=("available", "consumed", "archived")); s.add_argument("--target-kind"); s.add_argument("--limit", type=int); s.set_defaults(func=cmd_material_list)
+    s = mt_sub.add_parser("list"); s.add_argument("--status", choices=("available", "consumed", "archived")); s.add_argument("--target-kind"); s.add_argument("--limit", type=int); s.add_argument("--revised", action="store_true", help="只看经审批人修正 / 补充说明的素材"); s.set_defaults(func=cmd_material_list)
     s = mt_sub.add_parser("get"); s.add_argument("id", type=int); s.set_defaults(func=cmd_material_get)
     s = mt_sub.add_parser("propose"); s.add_argument("id", type=int); s.add_argument("--target-kind", required=True); s.add_argument("--target-code", required=True); s.add_argument("--kind", choices=("new", "update"), required=True); s.add_argument("--payload", required=True); s.add_argument("--rationale", help="修订理由；长文本用 @path 读文件"); s.add_argument("--author"); s.add_argument("--model-name"); s.set_defaults(func=cmd_material_propose)
     mt_sub.add_parser("doctor").set_defaults(func=cmd_material_doctor)
@@ -1090,8 +1093,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--sensitivity", choices=("public", "internal", "sensitive"), help="table_doc: sensitivity 字段")
     s.add_argument("--schema-name", help="table_doc: schema_name 字段；kind=new 必填（--auto-fetch-columns 会自动用 introspect.schema 填充）")
     s.add_argument("--columns-json", help="table_doc: 手贴 columns_json @path 或 JSON 串")
-    s.add_argument("--auto-fetch-columns", action="store_true", help="table_doc: 自动调 /_introspect 拉 columns_json，并把 introspect.schema 填到 schema_name；默认同时合并 duckdb_columns().comment 到 cn_name")
-    s.add_argument("--skip-comment-fetch", action="store_true", help="table_doc: 与 --auto-fetch-columns 配合，跳过 duckdb_columns().comment 合并；仅当探查接口无权限或注解需后置补时使用")
+    s.add_argument("--auto-fetch-columns", action="store_true", help="table_doc: 自动调 /_introspect 拉 columns_json，并把 introspect.schema 填到 schema_name；cn_name 由服务端用业务库列注释预填")
+    s.add_argument("--skip-comment-fetch", action="store_true", help="table_doc: 与 --auto-fetch-columns 配合，清空预填的 cn_name（列注释不可信、需后置人工补时使用）")
     # role_pack_meta 便利参数
     s.add_argument("--name", help="role_pack_meta: 角色显示名（1-128 字符）")
     s.add_argument("--description-file", help="role_pack_meta: 从文件读 description（适合多行路由摘要），与 --description 二选一")

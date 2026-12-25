@@ -1217,7 +1217,7 @@ def audit_references(
 
     # ---- table_acl 列漂移 ----
     #
-    # 列权限是**黑名单**：allowed_columns 里只有 "!列名" 生效（口径见 PRD §7.2.4）。
+    # 列权限是**黑名单**：allowed_columns 里只有 "!列名" 生效（口径见）。
     # 判据据此分两路——旧实现拿整个 allowed_columns 去减真实列，结果是配得越规范误报
     # 越多（"!id_card" 永远不在真实列名里），而真正危险的漂移反而查不出来。
     #

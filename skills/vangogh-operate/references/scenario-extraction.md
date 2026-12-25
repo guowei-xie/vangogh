@@ -22,7 +22,7 @@
 
 **触发**：用户给出一份文档 / SOP / 链接 / 代码片段，希望"录入 / 入库 / 加进平台 / 做成角色"。
 
-**先看角色域**：若 `whoami`（见 SKILL.md 第二步）显示 `bound_role_pack` 非空，本会话操作者是绑定角色运营——**归属默认即绑定角色包**，不必追问第 1 问；仅当用户明确说"这份资料要跨角色共用 / 是给别的角色的"时才继续问清目标角色，并提醒：跨角色的 update 提案可以创建，但最终 apply 会被 `SCOPE_DENIED` 拦、需移交全量视角运营。`whoami` 无绑定（全量视角）时保持下面的硬性追问。
+**先看角色域**：若 `whoami`（见 SKILL.md 第二步）显示 `bound_role_pack` 非空，本会话操作者是绑定角色运营——**归属默认即绑定角色包**，不必追问第 1 问；仅当用户明确说"这份资料要跨角色共用 / 是给别的角色的"时才继续问清目标角色，并提醒：跨角色的 update 提案可以创建，但最终 apply 会被 `SCOPE_DENIED` 拦、需移交全量视角运营。只影响本角色的提案（含你提的全新资产）用户可自行在后台 apply，随后提 `role_pack_version` 提案组装版本、apply 后在后台「设为发布中」；新版本的表范围不得超出当前已发布版本（见 SKILL.md 第二步）。`whoami` 无绑定（全量视角）时保持下面的硬性追问。
 
 **在调任何 inventory / propose 接口之前，先一次性问清三件事**：
 
@@ -83,17 +83,14 @@ python3 -m scripts.vangogh_admin propose list --status draft,proposed
 python3 -m scripts.vangogh_admin inventory introspect <table_name>
 ```
 
-返回结构：`{name, schema, columns: [...], source: "duckdb"}`，把 `schema` 填进 payload 的 `schema_name`、`columns` 填进 `columns_json` 即可。新表入库**唯一**路径就是 `inventory introspect → propose new --target-kind table_doc`；apply 时若 `tables_meta` 中不存在该行会按 payload 直接 INSERT。
+返回结构：`{name, schema, columns: [...], source: "local"}`，把 `schema` 填进 payload 的 `schema_name`、`columns` 填进 `columns_json` 即可。新表入库**唯一**路径就是 `inventory introspect → propose new --target-kind table_doc`；apply 时若 `tables_meta` 中不存在该行会按 payload 直接 INSERT。
 
-> ⚠️ **`/_introspect/duckdb/tables/<t>` 只反射 information_schema，丢弃 `COMMENT ON COLUMN`**。这意味着直接拿 `inventory introspect` 的 columns 拼 payload，`cn_name` 会全部是空字符串——对后续 ACL / 自然语言问答完全是降级。注解的权威来源是 `duckdb_columns().comment`，必须经由 ad-hoc 只读 SQL 兜底拉取（见下方"注解补全"小节）。
+> `/_introspect/duckdb/tables/<t>`（路径里的 `duckdb` 是历史名，与当前引擎无关）反射 information_schema 时会把列注释预填进 `cn_name`；没有注释的列 `cn_name` 为空串，交审核手补。
 
 `propose new` 已经内建 table_doc 便利参数，最省事的姿势：
 
 ```bash
-# --auto-fetch-columns 会做两件事：
-#   1) 调 /_introspect 拉 columns_json + schema_name
-#   2) 同时调 /_introspect/duckdb/query 拉 duckdb_columns().comment 合并到 cn_name
-# 任何一步失败都会给出 stderr 警告但不中断
+# --auto-fetch-columns：调 /_introspect 拉 columns_json（cn_name 已由列注释预填）+ schema_name
 python3 -m scripts.vangogh_admin propose new \
   --target-kind table_doc \
   --kind new \
@@ -105,17 +102,8 @@ python3 -m scripts.vangogh_admin propose new \
 ```
 
 **注解补全细则：**
-- `--auto-fetch-columns` 默认合并注解；只有在 token 缺 `business_db.read.duckdb.query` 权限、或注解本来就要审核兜底时才加 `--skip-comment-fetch`
-- 约定列 `dt` / `pt` / `ds` / `etl_date` 等通常在 DuckDB 里**没有 COMMENT**，agent 端不要凭名字猜含义；payload 里这些列 `cn_name` 留空，审核时由 reviewer 手补（也可在 apply 前用 `propose add-revision` 单独补一条 patch revision）
-- 候选 payload 是手贴 columns_json（`--columns-json @file.json`）而不是 `--auto-fetch-columns` 时，需要自己跑一遍：
-
-```bash
-python3 -m scripts.vangogh_admin inventory query \
-  --sql "SELECT column_name, comment FROM duckdb_columns() WHERE table_name = '<t>'" \
-  --limit 1000
-```
-
-把结果合并到 `columns_json[*].cn_name` 后再 `propose new`。
+- 列注释由服务端预填；注释不可信、需要审核时整体后置补的，加 `--skip-comment-fetch` 清空 `cn_name`
+- 约定列 `dt` / `pt` / `ds` / `etl_date` 等通常**没有注释**，agent 端不要凭名字猜含义；payload 里这些列 `cn_name` 留空，审核时由 reviewer 手补（也可在 apply 前用 `propose add-revision` 单独补一条 patch revision）
 
 如果不希望由 CLI 触发 introspect（例如 schema 已知、agent 想完整控制 payload），手动写：
 
@@ -188,10 +176,11 @@ python3 -m scripts.vangogh_admin inventory role-pack <role_code>
 只要候选 payload 里出现 SQL 字段（典型场景：`metric.sql` / `sql_template.sql` / `table_doc.sql_examples` / `workflow` / `method` 内嵌的 SQL 片段），落库前必须按 `references/sql-normalization.md` 做规范化：
 
 1. **删除 `src_db.` 库前缀**：`src_db.xxxx_table` → `xxxx_table`
-2. **mysql 表名 → DuckDB 表名替换**（已知映射见 `sql-normalization.md`；不在表里的先问用户，不要照原文落库）
-3. **mysql / hive 方言改写为 DuckDB 兼容语法**（日期函数、`LIMIT m,n`、反引号标识符、`LATERAL VIEW`、`IFNULL/NVL` 等）
+2. **外部表名 → 平台表名替换**（已知映射见 `sql-normalization.md`；不在表里的先问用户，不要照原文落库）
+3. **改写为业务库当前方言**（DuckDB 或 MySQL 8.0，判断方法与改写表见 `sql-normalization.md`；远程数据源的表按该源方言写）
+4. **处理数据口径**：确认文本列里空值、首尾空白的实际写法，并用 `inventory query` 实跑一次
 
-未走完 SQL 规范化的候选**不要进入 Step 4**——产出的 sql_template / metric.sql 会在客户端运行时直接报 `Catalog Error` 或 `Parser Error`，污染提案池。规范化后在 rationale 里显式写"SQL 已按 references/sql-normalization.md 规范化"便于 reviewer 复核。
+未走完 SQL 规范化的候选**不要进入 Step 4**——产出的 sql_template / metric.sql 会在客户端运行时直接报语法错误（1064）或表/列不存在，污染提案池；口径没处理的则会静默算错。规范化后在 rationale 里显式写"SQL 已按 references/sql-normalization.md 规范化"便于 reviewer 复核。
 
 候选 ≥ 3 条时，**先列清单让用户勾**：
 
@@ -403,7 +392,7 @@ python3 -m scripts.vangogh_admin propose new \
 
 - **配置文件必须叫 `config.yaml`**：`config.yml` 不会被脚本读取。用户说"配好了"但脚本报缺失时，先 `ls -la` 检查文件名和 `chmod 600`，不要直接发起 API 调用。
 - **SKILL_DIR 副本可能落后于 repo 版本**：`~/.claude/skills/vangogh-operate/scripts/vangogh_admin.py` 是装包时拷过去的快照；CLI 里没出现你预期的子命令时，先 `diff $REPO/skills/vangogh-operate/scripts/vangogh_admin.py ~/.claude/skills/vangogh-operate/scripts/vangogh_admin.py`，差则覆盖 SKILL_DIR 版本。**不要**因为 SKILL_DIR 缺命令就降级到 curl/绕开 CLI。
-- **introspect 不带 `comment` 是 known limitation**：服务端反射只走 information_schema；任何依赖 cn_name 的下游（ACL / 自然语言问答 / 报告渲染）都需要 `duckdb_columns().comment` 兜底。`propose new --auto-fetch-columns` 已内建合并；约定列（dt/pt/ds/etl_date）通常无 COMMENT，留空交审核手补，不要凭名字猜。
+- **introspect 的 cn_name 来自业务库列注释**：没写注释的列为空串；约定列（dt/pt/ds/etl_date）通常无注释，留空交审核手补，不要凭名字猜。
 - **system_prompt 与角色包硬绑定**：想新建一个新角色 → 必须先在后台 UI `POST /role-packs`（本 skill 不做）。提案池里只能改已存在角色的 system_prompt 内容
 - **RolePack 存在不等于 system_prompt 有内容**：新角色常见状态是 system_prompt 资产已创建但 content 为空，此时应创建 `system_prompt/update/<role_code>__system_prompt` 提案。
 - **table_doc 的 payload 用 `table_name` 不是 `code`**——其他五类都是 `code`

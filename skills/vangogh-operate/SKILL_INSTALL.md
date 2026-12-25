@@ -107,7 +107,7 @@ test -f ~/.claude/skills/vangogh-operate/SKILL.md \
 
 ## 关于后续升级
 
-0.1.9 起本 skill 会**自己检查更新**：每次技能被触发时先跑一次
+本 skill 会**自己检查更新**：每次技能被触发时先跑一次
 `python3 "${SKILL_DIR}/scripts/self_update.py" --check`，发现新版就自动 `--apply` 升级，
 `config.yaml` 原样保留（不需要重新签发令牌）。用户也可以随时手工执行这两条命令。
 因此**这份安装文档只在首次安装时需要**。

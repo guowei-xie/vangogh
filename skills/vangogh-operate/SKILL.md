@@ -76,7 +76,11 @@ python3 -m scripts.vangogh_admin whoami
   - **参与允许**：可以对共享资产（本角色也引用的）创建提案 / 推修订；但影响其他角色的提案最终 apply 会被 `403 SCOPE_DENIED` 拦，只能由全量视角运营执行——这类提案在输出的"影响表"里必须明示"需移交全量运营 apply"。
   - **无关目标拒绝**：对完全不属于本角色的资产创建提案 / 推修订会直接 403。
   - **全局资产不可操作**：`system_agent` 与平台全局系统提示词（`__platform_global__system_prompt`）对绑定运营完全关闭（参与也拒），遇到相关诉求引导用户找全量视角运营。
-  - 收到 `SCOPE_DENIED` 时，错误 details 里的 `affected_role_packs` 列出受影响角色包；不要重试绕过，向用户说明处置路径。
+  - **只看得到本角色的角色包与提案**：`inventory role-pack` / `manifest` 查别的角色包返回 404；提案池只列与本角色有关的提案（影响域含本角色，或尚无归属且由你创建 / 来自本角色素材）。别的角色的专属提示词（`<其它角色>__system_prompt`）同样 404。指标 / 方法 / SQL 模板 / 工作流 / 表元数据全量可读——入库前先查有没有现成可复用的。
+  - **发布闭环由绑定运营本人在后台网页完成**：技能照常只产出提案；提案影响域只含本角色（或是你提的全新资产）时，用户自己就能在后台 apply，不必移交。资产变更 apply 后，再提一个 `target_kind=role_pack_version` 的提案组装新版本，用户 apply 得到版本草稿，然后在角色包详情页点「设为发布中」。每一步都给出后台链接，红线不变：技能不代为 apply / 发布。
+  - **表范围有上限**：新版本的 `table_acl` 不得超出本角色**当前已发布版本**——不能新增表、不能去掉已有的禁查列、不能改行过滤；收窄可以。组装版本提案前先 `inventory manifest <角色> <当前版本>` 取现有 `table_acl` 原样沿用。确需扩大范围时提案照常创建，但在输出里明示「需移交全量视角运营 apply 并发布」（`SCOPE_DENIED` 的 `reason=acl_expand`，details 会列出超出的表 / 列）。角色包还没有已发布版本时，首次发布同样要全量视角运营来做。
+  - **角色包上只有三个动作下放**：组装版本、保存草稿、设为发布中。新建角色包、改名称描述、下线版本、指派用户、归档、绑定运营人都不在范围内（`reason=role_pack_action`），遇到这类诉求移交全量视角运营。
+  - 收到 `SCOPE_DENIED` 时，错误 details 里的 `affected_role_packs` 列出受影响角色包、`hint` 给出处置说明；不要重试绕过，向用户说明处置路径。
 
 ## 怎么挑场景
 
@@ -110,9 +114,10 @@ python3 -m scripts.vangogh_admin whoami
 
 ## 通用约束
 - 凡是**批量** ≥ 3 个资产时，先把候选清单列给用户、让用户勾选要执行的项，再逐条调接口
-- 候选 payload 含 SQL 字段时（`metric.sql` / `sql_template.sql` / `table_doc.sql_examples` / 任何会被 DuckDB 执行的片段），**必须**先按 `references/sql-normalization.md` 做规范化：删 `src_db.` 库前缀、按表名映射改 mysql 表名、把 mysql/hive 方言改成 DuckDB 兼容写法；rationale 里显式声明"已按 sql-normalization 规范化"
+- 候选 payload 含 SQL 字段时（`metric.sql` / `sql_template.sql` / `table_doc.sql_examples` / 任何会被业务库执行的片段），**必须**先按 `references/sql-normalization.md` 做规范化：删 `src_db.` 库前缀、按表名映射改 mysql 表名、改成业务库当前方言（DuckDB 或 MySQL，见该文档第 0 节）的写法，并用 `inventory query` 实跑；rationale 里显式声明"已按 sql-normalization 规范化"
 - 批量写入前先跑只读 preflight：`inventory overview`、目标 `role-pack`、相关资产 `inventory list/detail`、`propose list --status draft,proposed`；写完后逐条 `propose get <id>` 校验 revision 和必填字段
 - 基于素材池生成提案时，先 `material list/get` 读素材与现状，再用 `material propose` 一次性创建 proposal + agent revision；成功后必须回显 `proposal_id`、`revision_id`、`material_status=consumed`
+- 素材候选带 `reviewer_edited` / `reviewer_note`（审批人修正 / 补充说明）时，以修订版正文与审批说明为准，`original` 只作背景；`rationale` 写明「依据审批人修正」。`material list --revised` 可只看这类素材
 - 写入前如果发现目标 code 已存在但 kind 选了 `new`，停下来询问"是要更新现有还是另选 code"——不要自动改 kind
 - 所有用户可见文本（summary、rationale）使用中文；payload 字段名保持英文 snake_case（平台 schema 要求）
 - API 报 `CP_PAYLOAD_MISSING_FIELD` 时，直接照错误里的 `missing` 数组补齐再重试——不要绕开校验
