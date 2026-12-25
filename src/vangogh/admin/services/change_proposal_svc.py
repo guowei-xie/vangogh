@@ -31,6 +31,7 @@ from vangogh.common.models import (
     TablesMeta,
     WorkflowDef,
 )
+from vangogh.common.timebase import utc_iso
 
 ROLE_PACK_VERSION_KIND = "role_pack_version"
 ROLE_PACK_META_KIND = "role_pack_meta"
@@ -329,7 +330,7 @@ async def list_proposals(
             "created_by_display": user_display.label(p.created_by, names),
             "reviewer": p.reviewer,
             "reviewer_display": user_display.label(p.reviewer, names),
-            "merged_at": p.merged_at,
+            "merged_at": utc_iso(p.merged_at),
             "created_at": p.created_at,
             "revision_count": counts.get(p.id, 0),
             "latest_revision": latest_src.get(p.id),
@@ -386,7 +387,7 @@ async def get_proposal(
         "created_by_display": user_display.label(proposal.created_by, names),
         "reviewer": proposal.reviewer,
         "reviewer_display": user_display.label(proposal.reviewer, names),
-        "merged_at": proposal.merged_at,
+        "merged_at": utc_iso(proposal.merged_at),
         "created_at": proposal.created_at,
         "revisions": [
             {

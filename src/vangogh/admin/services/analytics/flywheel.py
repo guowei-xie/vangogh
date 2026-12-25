@@ -12,6 +12,7 @@ from sqlalchemy import case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vangogh.common.models import ChangeProposal, Feedback, FeedbackMaterial
+from vangogh.common.timebase import db_to_utc, db_utc_offset_seconds
 
 from .metrics import _rate, _round1
 from .scopes import FlywheelScope
@@ -54,18 +55,22 @@ async def feedback_funnel(
     ).one()
 
     # 提案从建单到合入的平均小时数（只看窗口内已合入的）
+    # merged_at 是 naive UTC，created_at 是 DB 时钟：先折到同一基准再相减
+    merged_at_db = func.timestampadd(
+        text("SECOND"), db_utc_offset_seconds(), ChangeProposal.merged_at
+    )
     avg_merge_hours = (
         await session.execute(
             select(
                 func.avg(
                     func.timestampdiff(
-                        text("HOUR"), ChangeProposal.created_at, ChangeProposal.merged_at
+                        text("HOUR"), ChangeProposal.created_at, merged_at_db
                     )
                 )
             ).where(
                 ChangeProposal.merged_at.isnot(None),
-                ChangeProposal.merged_at >= scope.start,
-                ChangeProposal.merged_at < scope.end,
+                ChangeProposal.merged_at >= db_to_utc(scope.start),
+                ChangeProposal.merged_at < db_to_utc(scope.end),
             )
         )
     ).scalar_one()

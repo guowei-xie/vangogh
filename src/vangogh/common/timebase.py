@@ -54,12 +54,22 @@ def utc_iso(ts: datetime | None) -> str | None:
 
     不带时区标记的话，前端会把它当本地时间，稳定早一个时区。
     """
-    return ts.isoformat() + "Z" if ts is not None else None
+    if ts is None:
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.astimezone(UTC).replace(tzinfo=None)
+    return ts.isoformat() + "Z"
 
 
 def db_to_utc(ts: datetime) -> datetime:
     """DB 基准的 naive 时间 → naive UTC，用于拿时间窗去筛 Python 侧写入的列。"""
     return ts.astimezone(UTC).replace(tzinfo=None)
+
+
+def db_utc_offset_seconds() -> int:
+    """DB 基准相对 UTC 的偏移秒数，用于在 SQL 里把 naive UTC 列折算到 DB 基准。"""
+    offset = datetime.now().astimezone().utcoffset()
+    return int(offset.total_seconds()) if offset is not None else 0
 
 
 def now_db() -> datetime:

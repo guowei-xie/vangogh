@@ -19,6 +19,7 @@ from vangogh.common.auth import generate_token, hash_token
 from vangogh.common.errors import VangoghError
 from vangogh.common.models import AdminToken, AdminUser
 from vangogh.common.timebase import now_utc as _now
+from vangogh.common.timebase import utc_iso
 
 
 async def _get_active_user(session: AsyncSession, admin_user_id: int) -> AdminUser:
@@ -200,4 +201,4 @@ async def update_pat_expires(
     tok.expires_at = expires_at
     await session.commit()
     invalidate_token_cache(tok.token_hash)
-    return {"id": tok.id, "expires_at": tok.expires_at}
+    return {"id": tok.id, "expires_at": utc_iso(tok.expires_at)}

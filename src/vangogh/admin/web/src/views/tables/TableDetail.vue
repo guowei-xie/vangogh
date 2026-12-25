@@ -31,7 +31,7 @@
         </span>
       </el-form-item>
       <el-form-item label="最后同步">
-        <span>{{ detail?.last_synced_at ?? '—' }}</span>
+        <span>{{ detail?.last_synced_at ? formatDateTime(detail.last_synced_at) : '—' }}</span>
       </el-form-item>
       <el-form-item label="description">
         <el-input v-model="form.description" type="textarea" :rows="3" />
@@ -71,6 +71,7 @@ import TableSourceTag from '../../components/TableSourceTag.vue'
 import ColumnsEditor from '../../components/ColumnsEditor.vue'
 import { tablesApi, type ColumnMeta, type TableDetail } from '../../api/tables'
 import { disableTableWithConfirm, enableTable } from '../../utils/tableLifecycle'
+import { formatDateTime } from '../../utils/format'
 import { useAuthStore } from '../../stores/auth'
 
 const route = useRoute()

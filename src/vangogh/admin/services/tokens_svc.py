@@ -10,6 +10,7 @@ from vangogh.admin.schemas import CreateTokenReq, CreateTokenResp
 from vangogh.common.auth import generate_token, hash_token
 from vangogh.common.errors import VangoghError
 from vangogh.common.models import RolePack, Token, TokenRolePack
+from vangogh.common.timebase import utc_iso
 
 
 async def _resolve_role_pack_ids(
@@ -182,7 +183,7 @@ async def update_token_expires(
     return {
         "token_id": tk.id,
         "user_label": tk.user_label,
-        "expires_at": tk.expires_at,
+        "expires_at": utc_iso(tk.expires_at),
     }
 
 

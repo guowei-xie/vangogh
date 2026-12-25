@@ -32,6 +32,7 @@ from vangogh.common.models import (
     SqlTemplate,
 )
 from vangogh.common.timebase import now_utc as _now
+from vangogh.common.timebase import utc_iso
 from vangogh.gateway.acl import load_app_acl, resolve_app_template
 from vangogh.gateway.audit import truncate_params
 from vangogh.gateway.query_service import (
@@ -187,10 +188,10 @@ async def get_app_detail(session: AsyncSession, app_id: int) -> dict[str, Any]:
                 "key_prefix": k.key_prefix,
                 "name": k.name,
                 "status": k.status,
-                "expires_at": k.expires_at,
+                "expires_at": utc_iso(k.expires_at),
                 "last_used_at": k.last_used_at,
                 "created_at": k.created_at,
-                "revoked_at": k.revoked_at,
+                "revoked_at": utc_iso(k.revoked_at),
             }
             for k in keys
         ],

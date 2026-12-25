@@ -9,8 +9,9 @@ from vangogh.admin.schemas import TableMetaUpdateReq
 from vangogh.admin.services import data_app_svc, impact_svc, scope_svc
 from vangogh.common.config import get_config
 from vangogh.common.db import get_session
-from vangogh.common.errors import VangoghError, TableNotFound
+from vangogh.common.errors import TableNotFound, VangoghError
 from vangogh.common.models import TablesMeta
+from vangogh.common.timebase import utc_iso
 
 router = APIRouter(prefix="/tables", tags=["tables"])
 
@@ -41,7 +42,7 @@ async def list_tables(
             "schema": r.schema_name,
             "sensitivity": r.sensitivity,
             "description": r.description,
-            "last_synced_at": r.last_synced_at,
+            "last_synced_at": utc_iso(r.last_synced_at),
             "source_code": r.source_code,
             "enabled": r.enabled,
             # 仅「config 有该段且已停用」为 False；本地表 / config 缺段（错误需暴露）均为 True
@@ -67,7 +68,7 @@ async def get_table(
         "sensitivity": row.sensitivity,
         "description": row.description,
         "columns": row.columns_json,
-        "last_synced_at": row.last_synced_at,
+        "last_synced_at": utc_iso(row.last_synced_at),
         "source_code": row.source_code,
         "enabled": row.enabled,
         "references": refs,

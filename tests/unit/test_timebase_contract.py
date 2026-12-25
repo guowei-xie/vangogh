@@ -106,3 +106,16 @@ def test_utc_iso_and_db_to_utc_are_consistent_across_timezones(monkeypatch: pyte
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+def test_utc_columns_leave_the_api_with_a_timezone_marker():
+    """schema 里的 naive UTC 列序列化后要带 Z；已带时区的值不能重复标记。"""
+    from datetime import UTC, datetime
+
+    from vangogh.admin.schemas import CreateDataAppKeyResp
+
+    for value in (datetime(2026, 12, 25, 10, 0), datetime(2026, 12, 25, 10, 0, tzinfo=UTC)):
+        resp = CreateDataAppKeyResp(api_key="k", key_id=1, key_prefix="p", expires_at=value)
+        assert resp.model_dump(mode="json")["expires_at"] == "2026-12-25T10:00:00Z"
+    never = CreateDataAppKeyResp(api_key="k", key_id=1, key_prefix="p", expires_at=None)
+    assert never.model_dump(mode="json")["expires_at"] is None

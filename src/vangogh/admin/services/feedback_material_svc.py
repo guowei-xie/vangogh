@@ -16,6 +16,7 @@ from vangogh.common.models import (
     RolePack,
 )
 from vangogh.common.timebase import now_utc as _now
+from vangogh.common.timebase import utc_iso
 
 MATERIAL_STATUSES = ("available", "consumed", "archived")
 
@@ -83,12 +84,12 @@ def _serialize_material(
         "session_scenario": row.session_scenario,
         "expected_outcome": row.expected_outcome,
         "consume_count": row.consume_count,
-        "last_consumed_at": row.last_consumed_at,
+        "last_consumed_at": utc_iso(row.last_consumed_at),
         "last_proposal_id": row.last_proposal_id,
         "archived_by": row.archived_by,
         "archived_by_display": user_display.label(row.archived_by, names),
         "archived_reason": row.archived_reason,
-        "archived_at": row.archived_at,
+        "archived_at": utc_iso(row.archived_at),
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }

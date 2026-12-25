@@ -552,7 +552,7 @@ async def _idle_tokens(session: AsyncSession) -> list[dict[str, Any]]:
             {
                 "user_label": r.user_label,
                 "token_hash_prefix": r.token_hash[:8],
-                "expires_at": r.expires_at.isoformat() if r.expires_at else None,
+                "expires_at": utc_iso(r.expires_at),
                 "last_used_at": effective.isoformat() if effective else None,
                 "idle_days": (now - effective).days if effective else None,
             }

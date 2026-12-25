@@ -11,12 +11,17 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PlainSerializer,
     field_validator,
     model_validator,
 )
 
 from vangogh.common.errors import VangoghError
 from vangogh.common.sql_guard import strip_legacy_allowlist, to_deny_entry
+from vangogh.common.timebase import utc_iso
+
+# naive UTC 列（见 common/timebase）：返回时带 Z，否则前端会当本地时间读
+UtcDatetime = Annotated[datetime, PlainSerializer(utc_iso, return_type=str, when_used="json")]
 
 ROLE_PACK_VERSION_PATTERN = re.compile(r"\d{4}\.\d{2}\.\d{2}\.\d+")
 """角色包版本号格式：日期类 YYYY.MM.DD.N（N 为当天序号，1 起递增）。
@@ -49,7 +54,7 @@ class CreateTokenResp(BaseModel):
     token: str | None
     token_id: int
     user_label: str
-    expires_at: datetime | None
+    expires_at: UtcDatetime | None
     role_pack_codes: list[str]
     new_token: bool = Field(
         ..., description="True=新建并展示一次；False=已有 token，仅追加了角色绑定"
@@ -71,7 +76,7 @@ class TokenDetailResp(BaseModel):
     id: int
     user_label: str
     status: str
-    expires_at: datetime | None
+    expires_at: UtcDatetime | None
     oa_ref: str | None
     created_at: datetime
     role_pack_codes: list[str]
@@ -576,7 +581,7 @@ class CreatePatResp(BaseModel):
     admin_user_id: int
     username: str
     label: str | None
-    expires_at: datetime | None
+    expires_at: UtcDatetime | None
     install_channels: list[TokenInstallChannel] = Field(default_factory=list)
 
 
@@ -586,7 +591,7 @@ class PatListItem(BaseModel):
     username: str
     label: str | None
     status: str
-    expires_at: datetime | None
+    expires_at: UtcDatetime | None
     last_used_at: datetime | None
     created_at: datetime
     created_by: str | None
@@ -689,7 +694,7 @@ class CreateDataAppKeyResp(BaseModel):
     api_key: str  # 一次性明文，仅创建响应返回
     key_id: int
     key_prefix: str
-    expires_at: datetime | None
+    expires_at: UtcDatetime | None
 
 
 class DataAppDryRunReq(BaseModel):

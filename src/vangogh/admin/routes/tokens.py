@@ -15,6 +15,7 @@ from vangogh.admin.schemas import (
 from vangogh.admin.services import plugin_build_svc, tokens_svc
 from vangogh.common.db import get_session
 from vangogh.common.models import RolePack, Token, TokenRolePack
+from vangogh.common.timebase import utc_iso
 
 router = APIRouter(prefix="/tokens", tags=["tokens"])
 
@@ -76,7 +77,7 @@ async def list_tokens(
             "id": r.id,
             "user_label": r.user_label,
             "status": r.status,
-            "expires_at": r.expires_at,
+            "expires_at": utc_iso(r.expires_at),
             "oa_ref": r.oa_ref,
             "created_at": r.created_at,
             "role_pack_codes": codes_by_token[r.id],
